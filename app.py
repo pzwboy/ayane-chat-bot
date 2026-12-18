@@ -51,7 +51,7 @@ class Settings:
     qq_secret: str
     deepseek_api_key: str
     deepseek_base_url: str = "https://api.deepseek.com"
-    deepseek_model: str = "deepseek-chat"
+    deepseek_model: str = "deepseek-flash"
     ai_decide_reply: bool = True
     group_ambient_reply: bool = False
     history_turns: int = 4
@@ -81,7 +81,7 @@ class Settings:
                 "API_BASE_URL", "DEEPSEEK_BASE_URL", default="https://api.deepseek.com"
             ).rstrip("/"),
             deepseek_model=first(
-                "API_MODEL", "DEEPSEEK_MODEL", default="deepseek-chat"
+                "API_MODEL", "DEEPSEEK_MODEL", default="deepseek-flash"
             ),
             ai_decide_reply=env_bool("AI_DECIDE_REPLY", True),
             group_ambient_reply=env_bool("GROUP_AMBIENT_REPLY", False),

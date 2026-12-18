@@ -72,7 +72,7 @@ python app.py
 | `DEEPSEEK_API_KEY` | 是 | - | DeepSeek API Key（使用自定义平台时可不填） |
 | `API_KEY` | 否 | - | 自定义平台 Key，填写后覆盖 `DEEPSEEK_API_KEY` |
 | `API_BASE_URL` | 否 | `https://api.deepseek.com` | 自定义平台地址，自动拼接 `/chat/completions` |
-| `API_MODEL` | 否 | `deepseek-chat` | 模型名称 |
+| `API_MODEL` | 否 | `deepseek-flash` | 模型名称 |
 | `AI_DECIDE_REPLY` | 否 | `true` | 是否让模型决定回不回；`false` 则必回 |
 | `GROUP_AMBIENT_REPLY` | 否 | `false` | 群内未点名时是否交给模型判断，开启后每条群消息都会调用 API |
 | `HISTORY_TURNS` | 否 | `4` | 每个会话保留的对话轮数，`0` 表示关闭上下文 |
