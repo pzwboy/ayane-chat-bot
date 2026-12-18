@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -267,10 +268,19 @@ class ConversationHistory:
             self._conversations.popitem(last=False)
 
 
+class ApiError(RuntimeError):
+    def __init__(self, status: int, body: str) -> None:
+        self.status = status
+        self.body = body
+        super().__init__(f"DeepSeek API 返回 HTTP {status}: {body[:300]}")
+
+
 class DeepSeekChat:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._session: Optional[aiohttp.ClientSession] = None
+        self._json_mode = True
+        self._send_thinking = True
         decision_rule = (
             "请按规则自行决定是否回复。"
             if settings.ai_decide_reply
@@ -285,10 +295,52 @@ class DeepSeekChat:
         direct: bool = True,
         must_reply: bool = False,
     ) -> Decision:
-        session = await self._get_session()
         system_prompt = self.system_prompt if direct else self.system_prompt + AMBIENT_RULES
         if must_reply:
             system_prompt += "\n这条消息必须回复：send 必须为 true，并给出 message。"
+        payload = self._build_payload(system_prompt, history, content)
+
+        text, finish, has_reasoning = await self._complete(payload)
+
+        # DeepSeek 文档提示 JSON 模式偶发返回空内容，先关闭 JSON 模式重试
+        if not text.strip() and payload.get("thinking", {}).get("type") == "enabled":
+            logger.warning("模型返回空内容（finish_reason=%s），关闭 thinking 重试", finish)
+            payload["thinking"] = {"type": "disabled"}
+            text, finish, has_reasoning = await self._complete(payload)
+
+        if not text.strip():
+            logger.warning(
+                "模型返回空内容（finish_reason=%s，reasoning_content=%s）",
+                finish,
+                "有" if has_reasoning else "无",
+            )
+            if self._json_mode:
+                logger.warning("关闭 JSON 模式重试一次")
+                self._json_mode = False
+                text, finish, has_reasoning = await self._complete(payload)
+
+        if not text.strip():
+            raise RuntimeError(
+                f"模型返回空内容，finish_reason={finish}，请检查 DEEPSEEK_THINKING / max_tokens"
+            )
+
+        always_reply = must_reply or not self.settings.ai_decide_reply
+        try:
+            return parse_decision(text, always_reply=always_reply)
+        except ValueError as exc:
+            if not self._json_mode:
+                raise
+            logger.warning("模型输出无法解析（%s），关闭 JSON 模式重试一次", exc)
+            self._json_mode = False
+            text, finish, _ = await self._complete(payload)
+            return parse_decision(text, always_reply=always_reply)
+
+    def _build_payload(
+        self,
+        system_prompt: str,
+        history: list[dict[str, str]],
+        content: str,
+    ) -> dict:
         payload = {
             "model": self.settings.deepseek_model,
             "messages": [
@@ -299,35 +351,71 @@ class DeepSeekChat:
             "temperature": 0.8,
             "max_tokens": 400,
             "stream": False,
-            "response_format": {"type": "json_object"},
-            "thinking": {"type": self.settings.deepseek_thinking},
         }
+        if self._json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        if self._send_thinking:
+            payload["thinking"] = {"type": self.settings.deepseek_thinking}
+        return payload
+
+    async def _complete(self, payload: dict) -> tuple[str, Optional[str], bool]:
+        payload = dict(payload)
+        if not self._json_mode:
+            payload.pop("response_format", None)
+        if not self._send_thinking:
+            payload.pop("thinking", None)
+
+        try:
+            result = await self._request_with_retry(payload)
+        except ApiError as exc:
+            if exc.status != 400:
+                raise
+            if "thinking" in payload:
+                logger.warning("平台不接受 thinking 参数，后续请求省略：%s", exc.body[:160])
+                self._send_thinking = False
+                payload.pop("thinking", None)
+            elif "response_format" in payload:
+                logger.warning(
+                    "平台不接受 response_format，后续请求省略：%s", exc.body[:160]
+                )
+                self._json_mode = False
+                payload.pop("response_format", None)
+            else:
+                raise
+            result = await self._request_with_retry(payload)
+
+        choice = result["choices"][0]
+        message = choice.get("message") or {}
+        content = message.get("content") or ""
+        return content, choice.get("finish_reason"), bool(message.get("reasoning_content"))
+
+    async def _request_with_retry(self, payload: dict) -> dict:
+        try:
+            return await self._request(payload)
+        except ApiError as exc:
+            if exc.status != 429 and exc.status < 500:
+                raise
+            logger.warning("DeepSeek 返回 HTTP %s，1.5 秒后重试一次", exc.status)
+        except RuntimeError:
+            logger.warning("请求 DeepSeek 失败，1.5 秒后重试一次")
+        await asyncio.sleep(1.5)
+        return await self._request(payload)
+
+    async def _request(self, payload: dict) -> dict:
+        session = await self._get_session()
         headers = {
             "Authorization": f"Bearer {self.settings.deepseek_api_key}",
             "Content-Type": "application/json",
         }
         url = self.settings.deepseek_base_url + "/chat/completions"
-
-        async with session.post(url, json=payload, headers=headers) as response:
-            if response.status != 200:
+        try:
+            async with session.post(url, json=payload, headers=headers) as response:
                 body = await response.text()
-                raise RuntimeError(
-                    f"DeepSeek API 返回 HTTP {response.status}: {body[:300]}"
-                )
-            result = await response.json()
-
-        choice = result["choices"][0]
-        content = choice["message"].get("content") or ""
-        if not content.strip():
-            reason = choice.get("finish_reason")
-            logger.error(
-                "模型返回空内容，finish_reason=%s。若开启 thinking，请调大 max_tokens 或关闭 thinking",
-                reason,
-            )
-        return parse_decision(
-            content,
-            always_reply=must_reply or not self.settings.ai_decide_reply,
-        )
+                if response.status != 200:
+                    raise ApiError(response.status, body)
+                return json.loads(body)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            raise RuntimeError(f"请求 DeepSeek 失败：{exc}") from exc
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -494,6 +582,13 @@ def main() -> None:
         raise SystemExit(f"配置错误：{exc}") from exc
 
     client = AyaneBot(settings)
+    logger.info(
+        "模型=%s 地址=%s thinking=%s 上下文=%s轮",
+        settings.deepseek_model,
+        settings.deepseek_base_url,
+        settings.deepseek_thinking,
+        settings.history_turns,
+    )
     client.run(appid=settings.qq_appid, secret=settings.qq_secret)
 
 
