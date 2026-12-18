@@ -46,14 +46,14 @@ docker compose logs -f ayane
 或使用预构建镜像：
 
 ```bash
-curl -LO https://github.com/pzwboy/ayane-qq-bot/releases/download/v1.0.2/ayane-qq-bot-v1.0.2.tar.gz
-docker load -i ayane-qq-bot-v1.0.2.tar.gz
+curl -LO https://github.com/pzwboy/ayane-qq-bot/releases/download/v1.0.5/ayane-qq-bot-v1.0.5.tar.gz
+docker load -i ayane-qq-bot-v1.0.5.tar.gz
 
 docker run -d \
   --name ayane \
   --env-file .env \
   --restart unless-stopped \
-  ayane-qq-bot:v1.0.2
+  ayane-qq-bot:v1.0.5
 ```
 
 本地运行：
@@ -75,7 +75,8 @@ python app.py
 | `API_MODEL` | 否 | `deepseek-flash` | 模型名称 |
 | `DEEPSEEK_THINKING` | 否 | `disabled` | 模型原生 thinking 开关，`enabled` 时思考 token 与正文共用额度，容易导致空回复 |
 | `AI_DECIDE_REPLY` | 否 | `true` | 是否让模型决定回不回；`false` 则必回 |
-| `GROUP_AMBIENT_REPLY` | 否 | `false` | 群内未点名时是否交给模型判断，开启后每条群消息都会调用 API |
+| `GROUP_AMBIENT_REPLY` | 否 | `true` | 群内未点名时是否交给模型判断并主动接话；`false` 则跳过不花 token |
+| `AMBIENT_COOLDOWN` | 否 | `15` | 同一群两次主动判断的最小间隔（秒），防止刷屏和持续消耗额度 |
 | `HISTORY_TURNS` | 否 | `4` | 每个会话保留的对话轮数，`0` 表示关闭上下文 |
 | `MAX_INPUT_CHARS` | 否 | `500` | 单条用户消息进入模型的最大字符数 |
 | `QQ_SANDBOX` | 否 | `false` | 使用 QQ 沙箱环境时设为 `true` |
@@ -87,7 +88,9 @@ QQ 官方平台对群机器人有两条不同的消息通道：
 | 群设置 | 推送事件 | 行为 |
 | --- | --- | --- |
 | 默认（仅 @） | `GROUP_AT_MESSAGE_CREATE` | 被 @ 时回复 |
-| 开启「获取群内全部消息」 | `GROUP_MESSAGE_CREATE` | 全量消息；被 @ 或叫「Ayane」「绫音」时回复，其余默认跳过 |
+| 开启「获取群内全部消息」 | `GROUP_MESSAGE_CREATE` | 全量消息；被 @ 或叫「Ayane」「绫音」直接回复，其余交给 AI 判断是否主动接话 |
+
+主动发言的节流：未点名的群消息在本地先过一道检查（内容至少 2 字、同一群两次判断间隔不小于 `AMBIENT_COOLDOWN` 秒），通过后才调用 API，由模型在 JSON 中决定 `send=true/false`。想完全关闭可设 `GROUP_AMBIENT_REPLY=false`。
 
 注意事项：
 
@@ -102,9 +105,10 @@ QQ 官方平台对群机器人有两条不同的消息通道：
 QQ 网关 (WebSocket)
       │  GROUP_AT_MESSAGE_CREATE / GROUP_MESSAGE_CREATE / C2C_MESSAGE_CREATE ...
       ▼
-  事件解析与去重 ──► 是否点名 ──► DeepSeek 单次请求 ──► 回复 / 沉默
-                        │
-                        └─ 未点名且未开启全量回复：直接跳过，不消耗 token
+  事件解析与去重 ──► 是否点名 ──► 本地节流 ──► DeepSeek 单次请求 ──► 回复 / 沉默
+                        │             │
+                        │             └─ 冷却中或消息过短：直接跳过，不消耗 token
+                        └─ 未点名且关闭主动发言：直接跳过
 ```
 
 模型返回约定为（`thought` 在 `send` 之前，先思考再决定）：
@@ -124,16 +128,25 @@ QQ 网关 (WebSocket)
 
 调用层具备以下容错：
 
-- **JSON 模式空内容**：DeepSeek 官方文档说明 `response_format: json_object` 偶发返回空 `content`。遇到空内容会自动关闭 JSON 模式重试一次，后续请求沿用该结论，不重复踩坑
-- **参数不兼容**：自定义 OpenAI 兼容平台若以 400 拒绝 `thinking` 或 `response_format`，会自动去掉对应参数后重试并记住
+- **JSON 模式空内容**：DeepSeek 官方文档说明 `response_format: json_object` 偶发返回空 `content`。遇到空内容时，仅本次请求关闭 JSON 模式重试并直接采用纯文本结果；下一条消息仍优先走 JSON 模式，不会永久退化成纯文本
+- **参数不兼容**：自定义 OpenAI 兼容平台若以 400 拒绝 `thinking` 或 `response_format`，会自动去掉对应参数后重试
 - **瞬时错误**：HTTP 429 / 5xx 或网络异常等待 1.5 秒重试一次；401 等鉴权错误不重试
-- **解析兜底**：兼容代码块、夹带说明文字、缺引号 key 等非严格输出，无法解析时把文本本身作为回复发送
+- **启动异常**：QQ 网关连接失败或运行中异常时自动等待 5 秒重建客户端，不会直接退出容器
+- **解析兜底**：兼容代码块、夹带说明文字、缺引号 key 等非严格输出；模型没返回 JSON 时把文本本身作为回复发送
+
+### 省 token 建议
+
+额度紧张时可以：
+
+1. 将 `HISTORY_TURNS=0` 关闭上下文，或调低轮数
+2. `GROUP_AMBIENT_REPLY=false` 或调大 `AMBIENT_COOLDOWN`，减少群聊主动判断次数
+3. 通过 `API_KEY` / `API_BASE_URL` / `API_MODEL` 切换到更便宜的中转或第三方模型
 
 ## 项目结构
 
 ```text
 app.py            机器人全部逻辑（配置、事件、模型调用、历史）
-tests/test_app.py 单元测试（20 项）
+tests/test_app.py 单元测试（22 项）
 Dockerfile        镜像构建
 compose.yaml      一键启动
 requirements.txt  Python 依赖
@@ -159,11 +172,13 @@ docker compose logs -f ayane
 | --- | --- |
 | `收到群聊@消息 ... 点名=True` | 事件已到达 |
 | `AI 选择不回复` | 模型判断不需要回复 |
+| `收到群消息 ... 点名=False` | 未点名的群聊进入主动发言判断 |
 | `已回复，类型=...` | 发送成功 |
-| `模型未返回 JSON，按纯文本回复处理` | 模型没守格式，但内容已正常发出 |
-| `模型返回空内容 ... 关闭 JSON 模式重试一次` | 触发空内容降级，第二条请求会正常返回 |
+| `模型返回空内容 ... 关闭 JSON 模式重试本次请求` | 本次请求降级为纯文本，下一条仍用 JSON 模式 |
 | `模型返回空内容 ... 关闭 thinking 重试` | thinking 占用了输出额度 |
+| `模型未返回 JSON，按纯文本回复处理` | 模型没守格式，但内容已正常发出 |
 | `平台不接受 thinking 参数` | 自定义平台不支持该字段，已自动省略 |
+| `机器人连接或运行异常，5 秒后重建连接` | QQ 网关或网络抖动，正在自动重连 |
 | `DeepSeek 返回 HTTP 503，1.5 秒后重试一次` | 瞬时故障，正在重试 |
 | 完全没有日志 | 检查是否 @、沙箱配置、机器人是否上线 |
 | `11253` / `应用无接口访问权限` | 调用了需要白名单的接口 |

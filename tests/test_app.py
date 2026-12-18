@@ -204,6 +204,15 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(loaded.ai_decide_reply)
         self.assertTrue(loaded.group_ambient_reply)
 
+    def test_token_saving_defaults(self):
+        env = {"QQ_APPID": "id", "QQ_SECRET": "s", "DEEPSEEK_API_KEY": "k"}
+        with patch.dict("os.environ", env, clear=True):
+            loaded = Settings.from_env()
+        self.assertTrue(loaded.group_ambient_reply)
+        self.assertEqual(loaded.history_turns, 4)
+        self.assertEqual(loaded.max_input_chars, 500)
+        self.assertEqual(loaded.ambient_cooldown, 15)
+
     def test_group_message_parser_registered(self):
         state = ConnectionState(lambda *args: None, None)
         self.assertIn("group_message_create", state.parsers)
@@ -265,22 +274,30 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["response_format"], {"type": "json_object"})
         self.assertEqual(payload["max_tokens"], 400)
         self.assertEqual(payload["thinking"], {"type": "disabled"})
+        self.assertIn("先思考、再回答", payload["messages"][0]["content"])
         self.assertEqual(
             payload["messages"][-2:],
             [history[0], {"role": "user", "content": "现在的话"}],
         )
 
-    async def test_empty_content_retries_without_json_mode(self):
-        session = FakeSession(empty_response(), ok_response())
+    async def test_empty_content_falls_back_per_request_only(self):
+        session = FakeSession(
+            empty_response(),
+            ok_response("在的"),
+            ok_response('{"send":true,"message":"还在"}'),
+        )
         chat = DeepSeekChat(settings())
         chat._session = session
 
-        decision = await chat.respond("在吗", [])
-
-        self.assertEqual(decision, Decision(True, "嗯"))
-        self.assertEqual(len(session.calls), 2)
+        first = await chat.respond("在吗", [])
+        self.assertEqual(first, Decision(True, "在的"))
         self.assertIn("response_format", session.calls[0][1]["json"])
         self.assertNotIn("response_format", session.calls[1][1]["json"])
+
+        # 下一条消息重新使用 JSON 模式，不会永久退化成纯文本
+        second = await chat.respond("还在吗", [])
+        self.assertEqual(second, Decision(True, "还在"))
+        self.assertIn("response_format", session.calls[2][1]["json"])
 
     async def test_empty_content_raises_when_retry_also_empty(self):
         session = FakeSession(empty_response(), empty_response())
@@ -378,6 +395,23 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(message.replies, [])
         self.assertEqual(bot.ai.calls, [])
+        await bot.close()
+
+    async def test_ambient_group_message_proactive_with_cooldown(self):
+        bot = AyaneBot(settings(ambient_cooldown=60))
+        bot.ai = FakeAI(Decision(True, "今天确实好热"), Decision(True, "嗯？"))
+        first = FakeGroupMessage("1", "今天好热")
+        second = FakeGroupMessage("2", "你们吃了吗")
+        too_short = FakeGroupMessage("3", "嗯")
+
+        await bot._handle(first, bot._group_key(first), "群消息", direct=False)
+        await bot._handle(second, bot._group_key(second), "群消息", direct=False)
+        await bot._handle(too_short, bot._group_key(too_short), "群消息", direct=False)
+
+        self.assertEqual(first.replies, [{"content": "今天确实好热"}])
+        self.assertEqual(second.replies, [])
+        self.assertEqual(too_short.replies, [])
+        self.assertEqual(len(bot.ai.calls), 1)
         await bot.close()
 
     async def test_mentioned_group_message_replies(self):

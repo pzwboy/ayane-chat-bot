@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import Optional
@@ -55,7 +56,8 @@ class Settings:
     deepseek_model: str = "deepseek-flash"
     deepseek_thinking: str = "disabled"
     ai_decide_reply: bool = True
-    group_ambient_reply: bool = False
+    group_ambient_reply: bool = True
+    ambient_cooldown: int = 15
     history_turns: int = 4
     max_input_chars: int = 500
     qq_sandbox: bool = False
@@ -87,7 +89,8 @@ class Settings:
             ),
             deepseek_thinking=_thinking_mode(),
             ai_decide_reply=env_bool("AI_DECIDE_REPLY", True),
-            group_ambient_reply=env_bool("GROUP_AMBIENT_REPLY", False),
+            group_ambient_reply=env_bool("GROUP_AMBIENT_REPLY", True),
+            ambient_cooldown=env_int("AMBIENT_COOLDOWN", 15, minimum=0, maximum=600),
             history_turns=env_int("HISTORY_TURNS", 4, minimum=0, maximum=20),
             max_input_chars=env_int("MAX_INPUT_CHARS", 500, minimum=1, maximum=4000),
             qq_sandbox=env_bool("QQ_SANDBOX", False),
@@ -279,7 +282,6 @@ class DeepSeekChat:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._session: Optional[aiohttp.ClientSession] = None
-        self._json_mode = True
         self._send_thinking = True
         decision_rule = (
             "请按规则自行决定是否回复。"
@@ -302,7 +304,6 @@ class DeepSeekChat:
 
         text, finish, has_reasoning = await self._complete(payload)
 
-        # DeepSeek 文档提示 JSON 模式偶发返回空内容，先关闭 JSON 模式重试
         if not text.strip() and payload.get("thinking", {}).get("type") == "enabled":
             logger.warning("模型返回空内容（finish_reason=%s），关闭 thinking 重试", finish)
             payload["thinking"] = {"type": "disabled"}
@@ -310,14 +311,13 @@ class DeepSeekChat:
 
         if not text.strip():
             logger.warning(
-                "模型返回空内容（finish_reason=%s，reasoning_content=%s）",
+                "模型返回空内容（finish_reason=%s，reasoning_content=%s），关闭 JSON 模式重试本次请求",
                 finish,
                 "有" if has_reasoning else "无",
             )
-            if self._json_mode:
-                logger.warning("关闭 JSON 模式重试一次")
-                self._json_mode = False
-                text, finish, has_reasoning = await self._complete(payload)
+            # 仅本次请求回退纯文本，下一条消息仍优先使用 JSON 模式
+            payload.pop("response_format", None)
+            text, finish, has_reasoning = await self._complete(payload)
 
         if not text.strip():
             raise RuntimeError(
@@ -328,10 +328,10 @@ class DeepSeekChat:
         try:
             return parse_decision(text, always_reply=always_reply)
         except ValueError as exc:
-            if not self._json_mode:
+            if "response_format" not in payload:
                 raise
-            logger.warning("模型输出无法解析（%s），关闭 JSON 模式重试一次", exc)
-            self._json_mode = False
+            logger.warning("模型输出无法解析（%s），关闭 JSON 模式重试本次请求", exc)
+            payload.pop("response_format", None)
             text, finish, _ = await self._complete(payload)
             return parse_decision(text, always_reply=always_reply)
 
@@ -351,17 +351,14 @@ class DeepSeekChat:
             "temperature": 0.8,
             "max_tokens": 400,
             "stream": False,
+            "response_format": {"type": "json_object"},
         }
-        if self._json_mode:
-            payload["response_format"] = {"type": "json_object"}
         if self._send_thinking:
             payload["thinking"] = {"type": self.settings.deepseek_thinking}
         return payload
 
     async def _complete(self, payload: dict) -> tuple[str, Optional[str], bool]:
         payload = dict(payload)
-        if not self._json_mode:
-            payload.pop("response_format", None)
         if not self._send_thinking:
             payload.pop("thinking", None)
 
@@ -378,7 +375,6 @@ class DeepSeekChat:
                 logger.warning(
                     "平台不接受 response_format，后续请求省略：%s", exc.body[:160]
                 )
-                self._json_mode = False
                 payload.pop("response_format", None)
             else:
                 raise
@@ -446,6 +442,7 @@ class AyaneBot(botpy.Client):
         self.ai = DeepSeekChat(settings)
         self.history = ConversationHistory(settings.history_turns)
         self._seen_message_ids: OrderedDict[str, None] = OrderedDict()
+        self._ambient_last: OrderedDict[str, float] = OrderedDict()
 
     async def on_ready(self) -> None:
         logger.info("Ayane 已连接 QQ，开始接收消息")
@@ -504,12 +501,11 @@ class AyaneBot(botpy.Client):
             logger.info("忽略空白消息，类型=%s", label)
             return
 
-        if not direct and not self.settings.group_ambient_reply:
-            logger.debug("群聊普通消息未点名，跳过，类型=%s，内容=%s", label, content)
+        if not direct and not self._allow_ambient(conversation_key, content):
             return
 
         logger.info(
-            "收到%s消息，会话=%s，点名=%s，内容=%s", label, conversation_key, direct, content
+            "收到%s，会话=%s，点名=%s，内容=%s", label, conversation_key, direct, content
         )
 
         utterance = f"{speaker}：{content}" if speaker else content
@@ -540,6 +536,25 @@ class AyaneBot(botpy.Client):
         except Exception as exc:
             logger.exception("消息处理失败，类型=%s，会话=%s", label, conversation_key)
             logger.error("失败原因：%s", exc)
+
+    def _allow_ambient(self, conversation_key: str, content: str) -> bool:
+        """群聊未点名时的本地节流：限制主动发言频率，避免每条消息都消耗 token。"""
+        if not self.settings.group_ambient_reply:
+            logger.debug("群聊普通消息未点名，且未开启主动发言，跳过")
+            return False
+        if len(content) < 2:
+            logger.debug("群聊消息过短，跳过主动发言")
+            return False
+        now = time.monotonic()
+        last = self._ambient_last.get(conversation_key)
+        if last is not None and now - last < self.settings.ambient_cooldown:
+            logger.debug("主动发言冷却中，跳过，会话=%s", conversation_key)
+            return False
+        self._ambient_last[conversation_key] = now
+        self._ambient_last.move_to_end(conversation_key)
+        if len(self._ambient_last) > 200:
+            self._ambient_last.popitem(last=False)
+        return True
 
     def _is_duplicate(self, message_id: str) -> bool:
         if message_id in self._seen_message_ids:
@@ -581,15 +596,25 @@ def main() -> None:
     except ValueError as exc:
         raise SystemExit(f"配置错误：{exc}") from exc
 
-    client = AyaneBot(settings)
     logger.info(
-        "模型=%s 地址=%s thinking=%s 上下文=%s轮",
+        "模型=%s 地址=%s thinking=%s 上下文=%s轮 主动发言=%s 冷却=%ss",
         settings.deepseek_model,
         settings.deepseek_base_url,
         settings.deepseek_thinking,
         settings.history_turns,
+        settings.group_ambient_reply,
+        settings.ambient_cooldown,
     )
-    client.run(appid=settings.qq_appid, secret=settings.qq_secret)
+    while True:
+        client = AyaneBot(settings)
+        try:
+            client.run(appid=settings.qq_appid, secret=settings.qq_secret)
+            break
+        except KeyboardInterrupt:
+            break
+        except Exception as exc:
+            logger.exception("机器人连接或运行异常，5 秒后重建连接：%s", exc)
+            time.sleep(5)
 
 
 if __name__ == "__main__":
