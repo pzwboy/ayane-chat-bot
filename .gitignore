@@ -1,0 +1,8 @@
+.env
+__pycache__/
+*.py[cod]
+*.log
+*.tar
+*.tar.gz
+.venv/
+artifacts/

@@ -1,0 +1,6 @@
+services:
+  ayane:
+    build: .
+    env_file: .env
+    init: true
+    restart: unless-stopped
