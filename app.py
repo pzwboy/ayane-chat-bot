@@ -52,6 +52,7 @@ class Settings:
     deepseek_api_key: str
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-flash"
+    deepseek_thinking: str = "disabled"
     ai_decide_reply: bool = True
     group_ambient_reply: bool = False
     history_turns: int = 4
@@ -83,12 +84,20 @@ class Settings:
             deepseek_model=first(
                 "API_MODEL", "DEEPSEEK_MODEL", default="deepseek-flash"
             ),
+            deepseek_thinking=_thinking_mode(),
             ai_decide_reply=env_bool("AI_DECIDE_REPLY", True),
             group_ambient_reply=env_bool("GROUP_AMBIENT_REPLY", False),
             history_turns=env_int("HISTORY_TURNS", 4, minimum=0, maximum=20),
             max_input_chars=env_int("MAX_INPUT_CHARS", 500, minimum=1, maximum=4000),
             qq_sandbox=env_bool("QQ_SANDBOX", False),
         )
+
+
+def _thinking_mode() -> str:
+    value = os.getenv("DEEPSEEK_THINKING", "disabled").strip().lower()
+    if value not in {"enabled", "disabled"}:
+        raise ValueError("DEEPSEEK_THINKING 必须是 enabled 或 disabled")
+    return value
 
 
 def env_bool(name: str, default: bool) -> bool:
@@ -125,6 +134,8 @@ class Decision:
 
 def parse_decision(content: str, always_reply: bool = False) -> Decision:
     text = (content or "").strip()
+    if not text:
+        raise ValueError("模型返回空内容")
     data = _load_json_object(text)
 
     if data is None:
@@ -286,9 +297,10 @@ class DeepSeekChat:
                 {"role": "user", "content": content},
             ],
             "temperature": 0.8,
-            "max_tokens": 200,
+            "max_tokens": 400,
             "stream": False,
             "response_format": {"type": "json_object"},
+            "thinking": {"type": self.settings.deepseek_thinking},
         }
         headers = {
             "Authorization": f"Bearer {self.settings.deepseek_api_key}",
@@ -304,7 +316,14 @@ class DeepSeekChat:
                 )
             result = await response.json()
 
-        content = result["choices"][0]["message"]["content"]
+        choice = result["choices"][0]
+        content = choice["message"].get("content") or ""
+        if not content.strip():
+            reason = choice.get("finish_reason")
+            logger.error(
+                "模型返回空内容，finish_reason=%s。若开启 thinking，请调大 max_tokens 或关闭 thinking",
+                reason,
+            )
         return parse_decision(
             content,
             always_reply=must_reply or not self.settings.ai_decide_reply,
