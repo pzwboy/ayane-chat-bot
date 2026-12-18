@@ -36,6 +36,13 @@ AMBIENT_RULES = """
 
 
 
+def _required(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise ValueError(f"缺少环境变量 {name}")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     qq_appid: str
@@ -51,20 +58,29 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
-        def required(name: str) -> str:
-            value = os.getenv(name, "").strip()
-            if not value:
-                raise ValueError(f"缺少环境变量 {name}")
-            return value
+        def first(*names: str, default: str = "") -> str:
+            for name in names:
+                value = os.getenv(name, "").strip()
+                if value:
+                    return value
+            return default
+
+        qq_appid = _required("QQ_APPID")
+        qq_secret = _required("QQ_SECRET")
+        api_key = first("API_KEY", "DEEPSEEK_API_KEY")
+        if not api_key:
+            raise ValueError("缺少环境变量 API_KEY 或 DEEPSEEK_API_KEY")
 
         return cls(
-            qq_appid=required("QQ_APPID"),
-            qq_secret=required("QQ_SECRET"),
-            deepseek_api_key=required("DEEPSEEK_API_KEY"),
-            deepseek_base_url=os.getenv(
-                "DEEPSEEK_BASE_URL", "https://api.deepseek.com"
-            ).strip().rstrip("/"),
-            deepseek_model=os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip(),
+            qq_appid=qq_appid,
+            qq_secret=qq_secret,
+            deepseek_api_key=api_key,
+            deepseek_base_url=first(
+                "API_BASE_URL", "DEEPSEEK_BASE_URL", default="https://api.deepseek.com"
+            ).rstrip("/"),
+            deepseek_model=first(
+                "API_MODEL", "DEEPSEEK_MODEL", default="deepseek-chat"
+            ),
             ai_decide_reply=env_bool("AI_DECIDE_REPLY", True),
             group_ambient_reply=env_bool("GROUP_AMBIENT_REPLY", False),
             history_turns=env_int("HISTORY_TURNS", 4, minimum=0, maximum=20),
@@ -146,13 +162,19 @@ def _load_json_object(text: str) -> Optional[dict]:
         candidates.append(brace.group(0))
 
     for candidate in candidates:
-        try:
-            data = json.loads(candidate)
-        except (json.JSONDecodeError, TypeError):
-            continue
-        if isinstance(data, dict):
-            return data
+        for variant in (candidate, _quote_bare_keys(candidate)):
+            try:
+                data = json.loads(variant)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if isinstance(data, dict):
+                return data
     return None
+
+
+def _quote_bare_keys(text: str) -> str:
+    """把 {send: true} 这类缺引号的 key 修成合法 JSON。"""
+    return re.sub(r'([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)', r'\1"\2"\3', text)
 
 
 class GroupMessageEvent:
