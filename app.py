@@ -9,8 +9,7 @@ from typing import Optional
 import aiohttp
 import botpy
 from botpy.connection import ConnectionState
-from botpy.http import Route
-from botpy.message import C2CMessage, DirectMessage, GroupMessage, Message
+from botpy.message import C2CMessage, DirectMessage, Message
 from dotenv import load_dotenv
 
 logger = logging.getLogger("ayane")
@@ -127,9 +126,9 @@ def parse_decision(content: str, always_reply: bool = False) -> Decision:
 
 
 class GroupMessageEvent:
-    """GROUP_MESSAGE_CREATE（群内全部消息）事件对象，qq-botpy 1.2.1 未内置。"""
+    """群聊消息事件，覆盖 GROUP_AT_MESSAGE_CREATE 与 GROUP_MESSAGE_CREATE。"""
 
-    __slots__ = ("_api", "id", "content", "group_openid", "member_openid", "mentions")
+    __slots__ = ("_api", "id", "content", "group_openid", "member_openid", "name", "mentions")
 
     def __init__(self, api, data: dict) -> None:
         self._api = api
@@ -138,7 +137,19 @@ class GroupMessageEvent:
         self.group_openid = data.get("group_openid")
         author = data.get("author") or {}
         self.member_openid = author.get("member_openid") or author.get("id")
+        self.name = (
+            author.get("member_nickname")
+            or author.get("username")
+            or member_label(self.member_openid)
+        )
         self.mentions = data.get("mentions") or []
+
+    @property
+    def addressed_to_bot(self) -> bool:
+        return any(
+            isinstance(mention, dict) and mention.get("is_you")
+            for mention in self.mentions
+        )
 
     async def reply(self, **kwargs):
         return await self._api.post_group_message(
@@ -147,11 +158,20 @@ class GroupMessageEvent:
 
 
 def _parse_group_message_create(self, payload):
-    self._dispatch("group_message_create", GroupMessageEvent(self.api, payload.get("d", {})))
+    self._dispatch(
+        "group_message_create", GroupMessageEvent(self.api, payload.get("d", {}))
+    )
 
 
-# ConnectionState 在初始化时扫描 parse_* 方法注册事件解析器，补上缺失的事件
+def _parse_group_at_message_create(self, payload):
+    self._dispatch(
+        "group_at_message_create", GroupMessageEvent(self.api, payload.get("d", {}))
+    )
+
+
+# ConnectionState 在初始化时扫描 parse_* 方法注册事件解析器
 ConnectionState.parse_group_message_create = _parse_group_message_create
+ConnectionState.parse_group_at_message_create = _parse_group_at_message_create
 
 
 class ConversationHistory:
@@ -237,50 +257,6 @@ class DeepSeekChat:
             await self._session.close()
 
 
-class MemberDirectory:
-    """查询群成员昵称。接口仅白名单机器人可用，不可用时自动回退到稳定标识。"""
-
-    def __init__(self, api) -> None:
-        self._api = api
-        self._cache: dict[tuple[str, str], str] = {}
-        self._disabled = False
-
-    async def label(self, group_openid: str, member_openid: Optional[str]) -> str:
-        if not member_openid:
-            return "群成员"
-
-        key = (group_openid, member_openid)
-        cached = self._cache.get(key)
-        if cached:
-            return cached
-
-        name = None if self._disabled else await self._fetch(group_openid, member_openid)
-        label = name or member_label(member_openid)
-        self._cache[key] = label
-        if len(self._cache) > 500:
-            self._cache.pop(next(iter(self._cache)))
-        return label
-
-    async def _fetch(self, group_openid: str, member_openid: str) -> Optional[str]:
-        route = Route(
-            "GET",
-            "/v2/groups/{group_openid}/members/{member_openid}",
-            group_openid=group_openid,
-            member_openid=member_openid,
-        )
-        try:
-            data = await self._api._http.request(route)
-        except Exception as exc:
-            self._disabled = True
-            logger.warning(
-                "群成员昵称接口不可用（需申请白名单），后续统一使用成员标识：%s", exc
-            )
-            return None
-
-        name = (data or {}).get("username") if isinstance(data, dict) else None
-        return name or None
-
-
 class AyaneBot(botpy.Client):
     def __init__(self, settings: Settings) -> None:
         intents = botpy.Intents(
@@ -297,7 +273,6 @@ class AyaneBot(botpy.Client):
         self.settings = settings
         self.ai = DeepSeekChat(settings)
         self.history = ConversationHistory(settings.history_turns)
-        self.members = MemberDirectory(self.api)
         self._seen_message_ids: OrderedDict[str, None] = OrderedDict()
 
     async def on_ready(self) -> None:
@@ -309,29 +284,23 @@ class AyaneBot(botpy.Client):
     async def on_direct_message_create(self, message: DirectMessage) -> None:
         await self._handle(message, f"channel-dm:{message.channel_id}", "频道私信")
 
-    async def on_group_at_message_create(self, message: GroupMessage) -> None:
-        speaker = await self.members.label(
-            message.group_openid, message.author.member_openid
-        )
+    async def on_group_at_message_create(self, message: GroupMessageEvent) -> None:
         await self._handle(
             message,
             self._group_key(message),
             "群聊@",
             direct=True,
-            speaker=speaker,
+            speaker=message.name,
         )
 
     async def on_group_message_create(self, message: GroupMessageEvent) -> None:
-        direct = self._is_addressed(message.content, message.mentions)
-        speaker = await self.members.label(
-            message.group_openid, message.member_openid
-        )
+        direct = message.addressed_to_bot or self._called_by_name(message.content)
         await self._handle(
             message,
             self._group_key(message),
             "群消息",
             direct=direct,
-            speaker=speaker,
+            speaker=message.name,
         )
 
     async def on_c2c_message_create(self, message: C2CMessage) -> None:
@@ -341,24 +310,10 @@ class AyaneBot(botpy.Client):
     def _group_key(message) -> str:
         return f"group:{message.group_openid}"
 
-    def _is_addressed(self, content: str, mentions) -> bool:
-        if "ayane" in content.lower() or "绫音" in content:
-            return True
-
-        tokens = set(re.findall(r"<@!?([^>]+)>", content))
-        try:
-            bot_id = str(self.robot.id)
-        except Exception:
-            bot_id = None
-
-        if bot_id:
-            for mention in mentions:
-                if isinstance(mention, dict):
-                    values = {str(value) for value in mention.values() if value}
-                    if bot_id in values:
-                        return True
-            return bot_id in tokens
-        return bool(tokens)
+    @staticmethod
+    def _called_by_name(content: str) -> bool:
+        lowered = content.lower()
+        return "ayane" in lowered or "绫音" in content
 
     async def _handle(
         self,
