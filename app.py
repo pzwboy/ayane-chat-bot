@@ -4,8 +4,9 @@ import logging
 import os
 import re
 import time
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import aiohttp
@@ -25,11 +26,12 @@ PERSONA_PROMPT = """你的网名是Ayane（绫音），一个戴眼镜的好奇�
 
 OUTPUT_RULES = """
 按「先思考、再回答」的顺序输出一个 JSON 对象，不要 Markdown：
-{"thought": "一句话说明你怎么判断的", "send": true, "message": "要发送的话"}
+{"thought": "一句话说明你怎么判断的", "send": true, "message": "要发送的话", "remember": ""}
 或：
-{"thought": "一句话说明为什么不回", "send": false, "message": ""}
+{"thought": "一句话说明为什么不回", "send": false, "message": "", "remember": ""}
 thought 必须最先给出，用一句简短中文说明你的判断，不超过40字。
 send=true 时 message 必须是非空中文回复，通常不超过80个字；send=false 时 message 必须为空。
+remember 可选：如果对方透露了值得长期记住的信息（名字、喜好、约定等），用一句不超过40字的话记录；否则留空字符串。
 对方明确@你或私聊你，属于直接找你说话：除广告、刷屏、纯链接外必须回复，不要因为胆怯而沉默。
 只有确实无法回应（如对方只发了一个无法理解的表情或乱码）时才返回 send=false。
 群聊里消息可能以「成员xxxx：」或「昵称：」开头标明发言人，那只是标识，不是你要复述的内容。
@@ -58,8 +60,9 @@ class Settings:
     ai_decide_reply: bool = True
     group_ambient_reply: bool = True
     ambient_cooldown: int = 15
-    history_turns: int = 4
+    history_turns: int = 8
     max_input_chars: int = 500
+    memory_file: str = "data/memory.json"
     qq_sandbox: bool = False
 
     @classmethod
@@ -91,8 +94,9 @@ class Settings:
             ai_decide_reply=env_bool("AI_DECIDE_REPLY", True),
             group_ambient_reply=env_bool("GROUP_AMBIENT_REPLY", True),
             ambient_cooldown=env_int("AMBIENT_COOLDOWN", 15, minimum=0, maximum=600),
-            history_turns=env_int("HISTORY_TURNS", 4, minimum=0, maximum=20),
+            history_turns=env_int("HISTORY_TURNS", 8, minimum=0, maximum=50),
             max_input_chars=env_int("MAX_INPUT_CHARS", 500, minimum=1, maximum=4000),
+            memory_file=first("MEMORY_FILE", default="data/memory.json"),
             qq_sandbox=env_bool("QQ_SANDBOX", False),
         )
 
@@ -134,6 +138,7 @@ class Decision:
     send: bool
     message: str
     thought: str = ""
+    remember: str = ""
 
 
 def parse_decision(content: str, always_reply: bool = False) -> Decision:
@@ -157,6 +162,9 @@ def parse_decision(content: str, always_reply: bool = False) -> Decision:
     thought = data.get("thought")
     thought = thought.strip() if isinstance(thought, str) else ""
 
+    remember = data.get("remember")
+    remember = remember.strip() if isinstance(remember, str) else ""
+
     message = data.get("message", "")
     if not isinstance(message, str):
         raise ValueError("DeepSeek 未返回有效的 message 字符串")
@@ -165,12 +173,12 @@ def parse_decision(content: str, always_reply: bool = False) -> Decision:
     if always_reply:
         if not message:
             raise ValueError("DeepSeek 返回了空回复")
-        return Decision(send=True, message=message, thought=thought)
+        return Decision(send=True, message=message, thought=thought, remember=remember)
     if data["send"] and not message:
         raise ValueError("DeepSeek 选择回复但内容为空")
     if not data["send"]:
-        return Decision(send=False, message="", thought=thought)
-    return Decision(send=True, message=message, thought=thought)
+        return Decision(send=False, message="", thought=thought, remember=remember)
+    return Decision(send=True, message=message, thought=thought, remember=remember)
 
 
 def _load_json_object(text: str) -> Optional[dict]:
@@ -247,28 +255,134 @@ ConnectionState.parse_group_message_create = _parse_group_message_create
 ConnectionState.parse_group_at_message_create = _parse_group_at_message_create
 
 
-class ConversationHistory:
-    def __init__(self, turns: int, max_conversations: int = 200) -> None:
-        self.max_messages = turns * 2
+class MemoryStore:
+    """单文件记忆：人设、JSON 格式、重要事项、各会话压缩上下文。"""
+
+    def __init__(
+        self,
+        path: str,
+        history_turns: int,
+        max_conversations: int = 50,
+        max_important: int = 20,
+    ) -> None:
+        self.path = Path(path)
+        self.max_context_lines = max(0, history_turns * 2)
         self.max_conversations = max_conversations
-        self._conversations: OrderedDict[str, deque[dict[str, str]]] = OrderedDict()
+        self.max_important = max_important
+        self._data = self._default()
+        self.read()
+        self._save()
 
-    def get(self, key: str) -> list[dict[str, str]]:
-        messages = self._conversations.get(key)
-        if messages is None:
-            return []
-        self._conversations.move_to_end(key)
-        return list(messages)
+    def _default(self) -> dict:
+        return {
+            "persona": PERSONA_PROMPT,
+            "format": OUTPUT_RULES.strip(),
+            "important": [],
+            "contexts": {},
+        }
 
-    def add(self, key: str, user_message: str, assistant_message: str) -> None:
-        if self.max_messages == 0:
-            return
-        messages = self._conversations.setdefault(key, deque(maxlen=self.max_messages))
-        messages.append({"role": "user", "content": user_message})
-        messages.append({"role": "assistant", "content": assistant_message})
-        self._conversations.move_to_end(key)
-        while len(self._conversations) > self.max_conversations:
-            self._conversations.popitem(last=False)
+    def _normalize(self, data: Optional[dict]) -> dict:
+        base = self._default()
+        important: list[str] = []
+        contexts: dict[str, list[str]] = {}
+        if isinstance(data, dict):
+            raw_important = data.get("important")
+            if isinstance(raw_important, list):
+                for item in raw_important:
+                    if isinstance(item, str) and item.strip():
+                        text = item.strip()[:120]
+                        if text not in important:
+                            important.append(text)
+            raw_contexts = data.get("contexts")
+            if isinstance(raw_contexts, dict):
+                for key, lines in raw_contexts.items():
+                    if not isinstance(key, str) or not isinstance(lines, list):
+                        continue
+                    cleaned = [line for line in lines if isinstance(line, str)]
+                    if self.max_context_lines:
+                        cleaned = cleaned[-self.max_context_lines:]
+                    else:
+                        cleaned = []
+                    if cleaned:
+                        contexts[key] = cleaned
+        return {
+            # 人设与 JSON 格式始终以当前代码为准，避免升级后沿用旧规则
+            "persona": base["persona"],
+            "format": base["format"],
+            "important": important[-self.max_important :],
+            "contexts": dict(list(contexts.items())[-self.max_conversations :]),
+        }
+
+    def _load_file(self) -> Optional[dict]:
+        try:
+            if not self.path.exists():
+                return None
+            loaded = json.loads(self.path.read_text(encoding="utf-8"))
+            return loaded if isinstance(loaded, dict) else None
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("读取记忆文件失败，将沿用内存中的记忆：%s", exc)
+            return None
+
+    def read(self) -> dict:
+        """回复前从磁盘重新读取，保证用的是最新记忆。"""
+        loaded = self._load_file()
+        if loaded is not None:
+            self._data = self._normalize(loaded)
+        return self._data
+
+    def _save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temp = self.path.with_name(self.path.name + ".tmp")
+            temp.write_text(
+                json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            os.replace(temp, self.path)
+        except OSError as exc:
+            logger.warning("写入记忆文件失败（%s）：%s", self.path, exc)
+
+    def render(self, conversation_key: str) -> str:
+        data = self.read()
+        parts = ["【你的人设】\n" + data["persona"]]
+        if data["important"]:
+            parts.append(
+                "【Ayane 认为重要的事】\n"
+                + "\n".join(f"- {item}" for item in data["important"])
+            )
+        context = data["contexts"].get(conversation_key) or []
+        if context:
+            parts.append(
+                "【本会话最近的聊天记录（仅供回忆，不要模仿成回复格式）】\n"
+                + "\n".join(context)
+            )
+        # 格式规则放在最后，确保模型始终按 JSON 协议输出
+        parts.append("【回复格式】\n" + data["format"])
+        return "\n\n".join(parts)
+
+    def append_exchange(
+        self,
+        conversation_key: str,
+        user_line: str,
+        assistant_line: Optional[str] = None,
+        remember: str = "",
+    ) -> None:
+        self.read()
+        if self.max_context_lines:
+            lines = list(self._data["contexts"].get(conversation_key, []))
+            lines.append(user_line)
+            if assistant_line:
+                lines.append(f"Ayane：{assistant_line}")
+            lines = lines[-self.max_context_lines :]
+            self._data["contexts"].pop(conversation_key, None)
+            self._data["contexts"][conversation_key] = lines
+            while len(self._data["contexts"]) > self.max_conversations:
+                oldest = next(iter(self._data["contexts"]))
+                del self._data["contexts"][oldest]
+        remember = remember.strip()[:120]
+        if remember and remember not in self._data["important"]:
+            self._data["important"].append(remember)
+            self._data["important"] = self._data["important"][-self.max_important :]
+        self._save()
 
 
 class ApiError(RuntimeError):
@@ -279,28 +393,31 @@ class ApiError(RuntimeError):
 
 
 class DeepSeekChat:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, memory: MemoryStore) -> None:
         self.settings = settings
+        self.memory = memory
         self._session: Optional[aiohttp.ClientSession] = None
         self._send_thinking = True
-        decision_rule = (
+        self.decision_rule = (
             "请按规则自行决定是否回复。"
             if settings.ai_decide_reply
             else "本次必须回复，send 固定为 true。"
         )
-        self.system_prompt = PERSONA_PROMPT + OUTPUT_RULES + "\n" + decision_rule
 
     async def respond(
         self,
         content: str,
-        history: list[dict[str, str]],
+        conversation_key: str,
         direct: bool = True,
         must_reply: bool = False,
     ) -> Decision:
-        system_prompt = self.system_prompt if direct else self.system_prompt + AMBIENT_RULES
+        system_prompt = self.memory.render(conversation_key)
+        if not direct:
+            system_prompt += "\n" + AMBIENT_RULES
+        system_prompt += "\n" + self.decision_rule
         if must_reply:
             system_prompt += "\n这条消息必须回复：send 必须为 true，并给出 message。"
-        payload = self._build_payload(system_prompt, history, content)
+        payload = self._build_payload(system_prompt, content)
 
         text, finish, has_reasoning = await self._complete(payload)
 
@@ -335,17 +452,11 @@ class DeepSeekChat:
             text, finish, _ = await self._complete(payload)
             return parse_decision(text, always_reply=always_reply)
 
-    def _build_payload(
-        self,
-        system_prompt: str,
-        history: list[dict[str, str]],
-        content: str,
-    ) -> dict:
+    def _build_payload(self, system_prompt: str, content: str) -> dict:
         payload = {
             "model": self.settings.deepseek_model,
             "messages": [
                 {"role": "system", "content": system_prompt},
-                *history,
                 {"role": "user", "content": content},
             ],
             "temperature": 0.8,
@@ -439,8 +550,8 @@ class AyaneBot(botpy.Client):
             ext_handlers=False,
         )
         self.settings = settings
-        self.ai = DeepSeekChat(settings)
-        self.history = ConversationHistory(settings.history_turns)
+        self.memory = MemoryStore(settings.memory_file, settings.history_turns)
+        self.ai = DeepSeekChat(settings, self.memory)
         self._seen_message_ids: OrderedDict[str, None] = OrderedDict()
         self._ambient_last: OrderedDict[str, float] = OrderedDict()
 
@@ -511,8 +622,7 @@ class AyaneBot(botpy.Client):
         utterance = f"{speaker}：{content}" if speaker else content
 
         try:
-            history = self.history.get(conversation_key)
-            decision = await self.ai.respond(utterance, history, direct=direct)
+            decision = await self.ai.respond(utterance, conversation_key, direct=direct)
 
             if not decision.send and direct and self.settings.ai_decide_reply:
                 logger.info(
@@ -520,18 +630,25 @@ class AyaneBot(botpy.Client):
                     decision.thought or "未给出理由",
                 )
                 decision = await self.ai.respond(
-                    utterance, history, direct=True, must_reply=True
+                    utterance, conversation_key, direct=True, must_reply=True
                 )
 
             if decision.thought:
                 logger.info("思考：%s", decision.thought)
+            if decision.remember:
+                logger.info("记住：%s", decision.remember)
 
             if not decision.send:
+                self.memory.append_exchange(
+                    conversation_key, utterance, None, decision.remember
+                )
                 logger.info("AI 选择不回复，类型=%s，会话=%s", label, conversation_key)
                 return
 
             await message.reply(content=decision.message)
-            self.history.add(conversation_key, utterance, decision.message)
+            self.memory.append_exchange(
+                conversation_key, utterance, decision.message, decision.remember
+            )
             logger.info("已回复，类型=%s，会话=%s，内容=%s", label, conversation_key, decision.message)
         except Exception as exc:
             logger.exception("消息处理失败，类型=%s，会话=%s", label, conversation_key)
@@ -597,13 +714,14 @@ def main() -> None:
         raise SystemExit(f"配置错误：{exc}") from exc
 
     logger.info(
-        "模型=%s 地址=%s thinking=%s 上下文=%s轮 主动发言=%s 冷却=%ss",
+        "模型=%s 地址=%s thinking=%s 上下文=%s轮 主动发言=%s 冷却=%ss 记忆文件=%s",
         settings.deepseek_model,
         settings.deepseek_base_url,
         settings.deepseek_thinking,
         settings.history_turns,
         settings.group_ambient_reply,
         settings.ambient_cooldown,
+        settings.memory_file,
     )
     while True:
         client = AyaneBot(settings)

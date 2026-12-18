@@ -9,7 +9,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app.py .
-RUN useradd --system --uid 10001 --home-dir /app appuser
+RUN useradd --system --uid 10001 --home-dir /app appuser \
+    && mkdir -p /app/data && chown -R appuser /app/data
 
 USER appuser
 CMD ["python", "app.py"]

@@ -1,6 +1,9 @@
 import json
+import os
 import sys
+import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -10,10 +13,10 @@ from botpy.connection import ConnectionState
 
 from app import (
     AyaneBot,
-    ConversationHistory,
     Decision,
     DeepSeekChat,
     GroupMessageEvent,
+    MemoryStore,
     Settings,
     clean_message,
     member_label,
@@ -26,10 +29,18 @@ def settings(**overrides):
         "qq_appid": "appid",
         "qq_secret": "secret",
         "deepseek_api_key": "key",
-        "history_turns": 2,
+        "memory_file": os.path.join(
+            tempfile.gettempdir(), f"ayane-test-{uuid.uuid4().hex}.json"
+        ),
     }
     values.update(overrides)
     return Settings(**values)
+
+
+def make_chat(**overrides):
+    cfg = settings(**overrides)
+    memory = MemoryStore(cfg.memory_file, cfg.history_turns)
+    return DeepSeekChat(cfg, memory), memory
 
 
 class FakeMessage:
@@ -59,8 +70,8 @@ class FakeAI:
         self.decisions = list(decisions)
         self.calls = []
 
-    async def respond(self, content, history, direct=True, must_reply=False):
-        self.calls.append((content, history, direct))
+    async def respond(self, content, conversation_key, direct=True, must_reply=False):
+        self.calls.append((content, conversation_key, direct))
         return self.decisions.pop(0)
 
     async def close(self):
@@ -128,6 +139,10 @@ class CoreTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             parse_decision('{"send":true,"message":""}')
+        self.assertEqual(
+            parse_decision('{"send":true,"message":"好","remember":"他叫小明"}'),
+            Decision(True, "好", "", "他叫小明"),
+        )
 
     def test_parse_tolerates_non_strict_output(self):
         self.assertEqual(
@@ -172,19 +187,45 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(clean_message("abcdef", 3), "abc")
         self.assertEqual(clean_message(None, 3), "")
 
-    def test_history_is_bounded(self):
-        history = ConversationHistory(turns=2)
-        for index in range(3):
-            history.add("chat", f"u{index}", f"a{index}")
-        messages = history.get("chat")
-        self.assertEqual(len(messages), 4)
-        self.assertEqual(messages[0]["content"], "u1")
-        self.assertEqual(messages[-1]["content"], "a2")
+    def test_memory_file_records_persona_format_and_context(self):
+        path = os.path.join(tempfile.gettempdir(), f"ayane-mem-{uuid.uuid4().hex}.json")
+        memory = MemoryStore(path, history_turns=2)
+        self.assertTrue(os.path.exists(path))
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        self.assertIn("Ayane", raw["persona"])
+        self.assertIn("JSON", raw["format"])
 
-    def test_history_can_be_disabled(self):
-        history = ConversationHistory(turns=0)
-        history.add("chat", "u", "a")
-        self.assertEqual(history.get("chat"), [])
+        for index in range(3):
+            memory.append_exchange("c2c:u1", f"u{index}", f"a{index}", f"记{index}")
+
+        reloaded = MemoryStore(path, history_turns=2)
+        data = reloaded.read()
+        self.assertEqual(
+            data["contexts"]["c2c:u1"],
+            ["u1", "Ayane：a1", "u2", "Ayane：a2"],
+        )
+        self.assertEqual(len(data["important"]), 3)
+        prompt = reloaded.render("c2c:u1")
+        self.assertIn("u2", prompt)
+        self.assertIn("Ayane：a2", prompt)
+        self.assertIn("记1", prompt)
+        self.assertIn("JSON", prompt)
+
+    def test_memory_can_disable_context(self):
+        path = os.path.join(tempfile.gettempdir(), f"ayane-mem-{uuid.uuid4().hex}.json")
+        memory = MemoryStore(path, history_turns=0)
+        memory.append_exchange("chat", "u", "a", "重要")
+        memory = MemoryStore(path, history_turns=0)
+        self.assertEqual(memory.read()["contexts"], {})
+        self.assertEqual(memory.read()["important"], ["重要"])
+
+    def test_memory_reads_latest_file_content(self):
+        path = os.path.join(tempfile.gettempdir(), f"ayane-mem-{uuid.uuid4().hex}.json")
+        memory = MemoryStore(path, history_turns=4)
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        payload["important"] = ["手改的重要记忆"]
+        Path(path).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        self.assertIn("手改的重要记忆", memory.render("chat"))
 
     def test_settings_validation(self):
         with patch.dict("os.environ", {}, clear=True):
@@ -209,9 +250,10 @@ class CoreTests(unittest.TestCase):
         with patch.dict("os.environ", env, clear=True):
             loaded = Settings.from_env()
         self.assertTrue(loaded.group_ambient_reply)
-        self.assertEqual(loaded.history_turns, 4)
+        self.assertEqual(loaded.history_turns, 8)
         self.assertEqual(loaded.max_input_chars, 500)
         self.assertEqual(loaded.ambient_cooldown, 15)
+        self.assertEqual(loaded.memory_file, "data/memory.json")
 
     def test_group_message_parser_registered(self):
         state = ConnectionState(lambda *args: None, None)
@@ -261,10 +303,10 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_deepseek_single_request(self):
         session = FakeSession(ok_response('{"send":true,"message":"这是什么颜色？"}'))
-        chat = DeepSeekChat(settings())
+        chat, memory = make_chat()
+        memory.append_exchange("chat", "之前的话", "之前的话")
         chat._session = session
-        history = [{"role": "user", "content": "之前的话"}]
-        decision = await chat.respond("现在的话", history)
+        decision = await chat.respond("现在的话", "chat")
         self.assertEqual(decision, Decision(True, "这是什么颜色？"))
         self.assertEqual(len(session.calls), 1)
         url, request = session.calls[0]
@@ -274,11 +316,14 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["response_format"], {"type": "json_object"})
         self.assertEqual(payload["max_tokens"], 400)
         self.assertEqual(payload["thinking"], {"type": "disabled"})
-        self.assertIn("先思考、再回答", payload["messages"][0]["content"])
+        system_prompt = payload["messages"][0]["content"]
+        self.assertIn("先思考、再回答", system_prompt)
+        self.assertIn("Ayane", system_prompt)
+        self.assertIn("之前的话", system_prompt)
         self.assertEqual(
-            payload["messages"][-2:],
-            [history[0], {"role": "user", "content": "现在的话"}],
+            payload["messages"][1], {"role": "user", "content": "现在的话"}
         )
+        self.assertEqual(len(payload["messages"]), 2)
 
     async def test_empty_content_falls_back_per_request_only(self):
         session = FakeSession(
@@ -286,50 +331,50 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             ok_response("在的"),
             ok_response('{"send":true,"message":"还在"}'),
         )
-        chat = DeepSeekChat(settings())
+        chat, _ = make_chat()
         chat._session = session
 
-        first = await chat.respond("在吗", [])
+        first = await chat.respond("在吗", "chat")
         self.assertEqual(first, Decision(True, "在的"))
         self.assertIn("response_format", session.calls[0][1]["json"])
         self.assertNotIn("response_format", session.calls[1][1]["json"])
 
         # 下一条消息重新使用 JSON 模式，不会永久退化成纯文本
-        second = await chat.respond("还在吗", [])
+        second = await chat.respond("还在吗", "chat")
         self.assertEqual(second, Decision(True, "还在"))
         self.assertIn("response_format", session.calls[2][1]["json"])
 
     async def test_empty_content_raises_when_retry_also_empty(self):
         session = FakeSession(empty_response(), empty_response())
-        chat = DeepSeekChat(settings())
+        chat, _ = make_chat()
         chat._session = session
 
         with self.assertRaisesRegex(RuntimeError, "空内容"):
-            await chat.respond("在吗", [])
+            await chat.respond("在吗", "chat")
 
     async def test_unsupported_thinking_param_falls_back(self):
         bad = FakeResponse(status=400, body='{"error":{"message":"unknown parameter: thinking"}}')
         session = FakeSession(bad, ok_response(), ok_response())
-        chat = DeepSeekChat(settings())
+        chat, _ = make_chat()
         chat._session = session
 
-        first = await chat.respond("在吗", [])
+        first = await chat.respond("在吗", "chat")
         self.assertEqual(first.message, "嗯")
         self.assertIn("thinking", session.calls[0][1]["json"])
         self.assertNotIn("thinking", session.calls[1][1]["json"])
 
-        second = await chat.respond("还在吗", [])
+        second = await chat.respond("还在吗", "chat")
         self.assertEqual(second.message, "嗯")
         self.assertNotIn("thinking", session.calls[2][1]["json"])
 
     async def test_transient_error_is_retried(self):
         failure = FakeResponse(status=503, body='{"error":"busy"}')
         session = FakeSession(failure, ok_response())
-        chat = DeepSeekChat(settings())
+        chat, _ = make_chat()
         chat._session = session
 
         with patch("app.asyncio.sleep", new=AsyncMock()):
-            decision = await chat.respond("在吗", [])
+            decision = await chat.respond("在吗", "chat")
 
         self.assertEqual(decision.message, "嗯")
         self.assertEqual(len(session.calls), 2)
@@ -337,11 +382,11 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
     async def test_auth_error_is_not_retried(self):
         failure = FakeResponse(status=401, body='{"error":"invalid key"}')
         session = FakeSession(failure)
-        chat = DeepSeekChat(settings())
+        chat, _ = make_chat()
         chat._session = session
 
         with self.assertRaisesRegex(RuntimeError, "HTTP 401"):
-            await chat.respond("在吗", [])
+            await chat.respond("在吗", "chat")
         self.assertEqual(len(session.calls), 1)
 
     async def test_ambient_prompt_differs(self):
@@ -349,13 +394,13 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             ok_response('{"send":false,"message":""}'),
             ok_response('{"send":true,"message":"在的"}'),
         )
-        chat = DeepSeekChat(settings())
+        chat, _ = make_chat()
         chat._session = session
-        await chat.respond("随便聊聊", [], direct=False)
+        await chat.respond("随便聊聊", "chat", direct=False)
         ambient_prompt = session.calls[0][1]["json"]["messages"][0]["content"]
         self.assertIn("可能不是在对你说话", ambient_prompt)
 
-        await chat.respond("在吗", [], direct=True)
+        await chat.respond("在吗", "chat", direct=True)
         direct_prompt = session.calls[1][1]["json"]["messages"][0]["content"]
         self.assertNotIn("可能不是在对你说话", direct_prompt)
 
@@ -372,7 +417,20 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ignored.replies, [])
         self.assertEqual(replied.replies, [{"content": "嗯，我在。"}])
         self.assertEqual(len(bot.ai.calls), 2)
-        self.assertEqual(len(bot.history.get("c2c:user")), 2)
+        context = bot.memory.read()["contexts"]["c2c:user"]
+        self.assertEqual(context, ["广告", "你好", "Ayane：嗯，我在。"])
+        await bot.close()
+
+    async def test_bot_records_remember_into_memory(self):
+        bot = AyaneBot(settings())
+        bot.ai = FakeAI(
+            Decision(True, "记下了，你叫小明。", "对方介绍了自己", "对方叫小明，喜欢蓝色")
+        )
+        message = FakeMessage("1", "我叫小明，喜欢蓝色")
+
+        await bot._handle(message, "c2c:user", "私聊")
+
+        self.assertEqual(bot.memory.read()["important"], ["对方叫小明，喜欢蓝色"])
         await bot.close()
 
     async def test_direct_message_retries_when_model_refuses(self):
@@ -430,7 +488,10 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message.replies, [{"content": "在的，怎么啦？"}])
         self.assertEqual(bot.ai.calls[0][0], "成员u1：在吗")
         self.assertTrue(bot.ai.calls[0][2])
-        self.assertEqual(len(bot.history.get("group:g1")), 2)
+        self.assertEqual(
+            bot.memory.read()["contexts"]["group:g1"],
+            ["成员u1：在吗", "Ayane：在的，怎么啦？"],
+        )
         await bot.close()
 
 

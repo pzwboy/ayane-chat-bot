@@ -4,3 +4,8 @@ services:
     env_file: .env
     init: true
     restart: unless-stopped
+    volumes:
+      - ayane-data:/app/data
+
+volumes:
+  ayane-data:
