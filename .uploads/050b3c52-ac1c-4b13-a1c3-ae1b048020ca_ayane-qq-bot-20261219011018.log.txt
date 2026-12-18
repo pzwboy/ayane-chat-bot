@@ -1,0 +1,72 @@
+[INFO]	(client.py:162)_bot_login	[botpy] 登录机器人账号中...
+[INFO]	(robot.py:65)update_access_token	[botpy] access_token expires_in 4092
+[INFO]	(client.py:181)_bot_init	[botpy] 程序启动...
+[INFO]	(connection.py:60)multi_run	[botpy] 最大并发连接数: 1, 启动会话数: 1
+[INFO]	(client.py:242)bot_connect	[botpy] 会话启动中...
+[INFO]	(gateway.py:115)ws_connect	[botpy] 启动中...
+[INFO]	(gateway.py:142)ws_identify	[botpy] 鉴权中...
+[INFO]	(gateway.py:85)on_message	[botpy] 机器人「Ayane」启动成功！
+[INFO]	(gateway.py:223)_send_heart	[botpy] 心跳维持启动...
+[ERROR]	(app.py:357)_handle	消息处理失败，类型=群消息，会话=group:757F9C3C4C739B564BA22978C5EE2102
+Traceback (most recent call last):
+  File "/app/app.py", line 346, in _handle
+    decision = await self.ai.respond(
+               ^^^^^^^^^^^^^^^^^^^^^^
+  File "/app/app.py", line 244, in respond
+    return parse_decision(
+           ^^^^^^^^^^^^^^^
+  File "/app/app.py", line 108, in parse_decision
+    data = json.loads(content)
+           ^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.11/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.11/json/decoder.py", line 337, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.11/json/decoder.py", line 355, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 19 (char 18)
+[ERROR]	(app.py:358)_handle	失败原因：Expecting value: line 1 column 19 (char 18)。群聊回复失败常见于机器人未上线、未开通群聊能力或超出被动回复时限
+[ERROR]	(app.py:357)_handle	消息处理失败，类型=群消息，会话=group:757F9C3C4C739B564BA22978C5EE2102
+Traceback (most recent call last):
+  File "/app/app.py", line 346, in _handle
+    decision = await self.ai.respond(
+               ^^^^^^^^^^^^^^^^^^^^^^
+  File "/app/app.py", line 244, in respond
+    return parse_decision(
+           ^^^^^^^^^^^^^^^
+  File "/app/app.py", line 108, in parse_decision
+    data = json.loads(content)
+           ^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.11/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.11/json/decoder.py", line 337, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.11/json/decoder.py", line 355, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 15 (char 14)
+[ERROR]	(app.py:358)_handle	失败原因：Expecting value: line 1 column 15 (char 14)。群聊回复失败常见于机器人未上线、未开通群聊能力或超出被动回复时限
+[ERROR]	(app.py:357)_handle	消息处理失败，类型=群消息，会话=group:757F9C3C4C739B564BA22978C5EE2102
+Traceback (most recent call last):
+  File "/app/app.py", line 346, in _handle
+    decision = await self.ai.respond(
+               ^^^^^^^^^^^^^^^^^^^^^^
+  File "/app/app.py", line 244, in respond
+    return parse_decision(
+           ^^^^^^^^^^^^^^^
+  File "/app/app.py", line 108, in parse_decision
+    data = json.loads(content)
+           ^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.11/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.11/json/decoder.py", line 337, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.11/json/decoder.py", line 355, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 13 (char 12)
+[ERROR]	(app.py:358)_handle	失败原因：Expecting value: line 1 column 13 (char 12)。群聊回复失败常见于机器人未上线、未开通群聊能力或超出被动回复时限

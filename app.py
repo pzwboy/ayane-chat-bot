@@ -105,9 +105,20 @@ class Decision:
 
 
 def parse_decision(content: str, always_reply: bool = False) -> Decision:
-    data = json.loads(content)
-    if not isinstance(data, dict) or not isinstance(data.get("send"), bool):
-        raise ValueError("DeepSeek 未返回有效的 send 布尔值")
+    text = (content or "").strip()
+    data = _load_json_object(text)
+
+    if data is None:
+        # 模型没按 JSON 输出时，退化为把文本本身当作回复
+        plain = re.sub(r"^```[a-zA-Z]*\s*|```$", "", text).strip()
+        plain = re.sub(r"^(回复|message)\s*[:：]\s*", "", plain, flags=re.I).strip()
+        if plain:
+            logger.warning("模型未返回 JSON，按纯文本回复处理：%s", plain[:120])
+            return Decision(send=True, message=plain)
+        return Decision(send=False, message="")
+
+    if not isinstance(data.get("send"), bool):
+        raise ValueError(f"DeepSeek 未返回有效的 send 字段：{text[:120]}")
 
     message = data.get("message", "")
     if not isinstance(message, str):
@@ -123,6 +134,25 @@ def parse_decision(content: str, always_reply: bool = False) -> Decision:
     if not data["send"]:
         return Decision(send=False, message="")
     return Decision(send=True, message=message)
+
+
+def _load_json_object(text: str) -> Optional[dict]:
+    candidates = [text]
+    fenced = re.match(r"^```(?:json)?\s*(.*?)```$", text, re.S)
+    if fenced:
+        candidates.insert(0, fenced.group(1).strip())
+    brace = re.search(r"\{.*\}", text, re.S)
+    if brace:
+        candidates.append(brace.group(0))
+
+    for candidate in candidates:
+        try:
+            data = json.loads(candidate)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
 
 
 class GroupMessageEvent:
@@ -355,7 +385,7 @@ class AyaneBot(botpy.Client):
             logger.info("已回复，类型=%s，会话=%s", label, conversation_key)
         except Exception as exc:
             logger.exception("消息处理失败，类型=%s，会话=%s", label, conversation_key)
-            logger.error("失败原因：%s。群聊回复失败常见于机器人未上线、未开通群聊能力或超出被动回复时限", exc)
+            logger.error("失败原因：%s", exc)
 
     def _is_duplicate(self, message_id: str) -> bool:
         if message_id in self._seen_message_ids:
@@ -386,9 +416,11 @@ def clean_message(content: Optional[str], max_chars: int) -> str:
 
 def main() -> None:
     load_dotenv()
+    # botpy 导入时会先调用一次 basicConfig（root 默认为 WARNING），这里强制覆盖才能看到 INFO 日志
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        force=True,
     )
     try:
         settings = Settings.from_env()
