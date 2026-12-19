@@ -1,25 +1,35 @@
-# Ayane QQ Bot
+# Ayane Chat Bot
 
-一个基于 QQ 开放平台官方 API 的聊天机器人，由 DeepSeek 驱动，采用 Ayane（绫音）人设：戴眼镜、好奇心旺盛、话不多的高二女生。
+一个 AI 模型驱动的聊天机器人，采用 Ayane（绫音）人设：戴眼镜、好奇心旺盛、话不多的高二女生。
 
-支持 QQ 群聊、好友私聊、频道 @ 与频道私信。收到消息后由模型自己判断要不要回复，不回复时不产生任何消息。
+支持 QQ 开放平台与 Telegram Bot，两者可以单独启用，也可以同时运行。收到消息后由 AI 模型自己判断要不要回复，不回复时不产生任何消息。
+
+默认使用 DeepSeek 官方 API（`deepseek-flash`），也可以通过环境变量接入任意 OpenAI 兼容平台，不绑定单一模型。
 
 ## 特性
 
-- 群聊 @、群聊全量消息、C2C 私聊、频道 @、频道私信五种入口
+- QQ：群聊 @、群聊全量消息、C2C 私聊、频道 @、频道私信
+- Telegram：私聊、群聊 @ / 回复机器人 / 叫名字，长轮询接入，无需公网端口或 Webhook
+- AI 模型驱动，支持任意 OpenAI 兼容的 Chat Completions 平台，留空则使用 DeepSeek 官方
 - 单次请求同时完成「是否回复」判断与「回复内容」生成，token 消耗低
-- 群聊消息自动带上发言人昵称，上下文按群共享，接近真人群聊的阅读体验
-- 单文件记忆 `data/memory.json`：人设、JSON 格式、各会话压缩上下文和 Ayane 认为重要的事，回复前重新读取
+- 群聊消息自动带上发言人昵称，上下文按会话共享，接近真人群聊的阅读体验
+- 单文件记忆 `data/memory.json`：人设、JSON 格式、各会话近期上下文、压缩摘要和 Ayane 认为重要的事，回复前重新读取
+- 伪无限上下文：超出 `HISTORY_TURNS` 被挤出的旧对话由 Ayane 总结压缩进记忆文件，随着对话不断合并更新
 - 消息去重、主动发言冷却、异常自动重连
 - 非 root 运行、无对外端口、仅需出站连接
-- 支持任意 OpenAI 兼容平台，留空则使用 DeepSeek 官方
 
 ## 快速开始
 
 ### 1. 准备凭据
 
+至少选择一种聊天平台：
+
 - QQ 开放平台（https://q.qq.com）创建机器人，获取 `AppID` 与 `AppSecret`
-- DeepSeek 开放平台（https://platform.deepseek.com）创建 API Key
+- Telegram：向 [@BotFather](https://t.me/BotFather) 发送 `/newbot` 获取 Bot Token
+
+以及 AI 模型凭据：
+
+- DeepSeek 开放平台（https://platform.deepseek.com）创建 API Key，或任意 OpenAI 兼容平台的 Key / 地址 / 模型名
 
 ### 2. 配置
 
@@ -27,13 +37,22 @@
 cp .env.example .env
 ```
 
-编辑 `.env`，至少填写：
+编辑 `.env`，例如只用 Telegram：
+
+```env
+TELEGRAM_BOT_TOKEN=123456:ABC...
+API_KEY=sk-xxx
+```
+
+或使用 QQ：
 
 ```env
 QQ_APPID=你的AppID
 QQ_SECRET=你的AppSecret
-DEEPSEEK_API_KEY=sk-xxx
+API_KEY=sk-xxx
 ```
+
+两套凭据都填写时会同时启动 QQ 和 Telegram，共用同一个记忆文件。
 
 ### 3. 启动
 
@@ -47,18 +66,18 @@ docker compose logs -f ayane
 或使用预构建镜像：
 
 ```bash
-curl -LO https://github.com/pzwboy/ayane-qq-bot/releases/download/v1.1.0/ayane-qq-bot-v1.1.0.tar.gz
-docker load -i ayane-qq-bot-v1.1.0.tar.gz
+curl -LO https://github.com/pzwboy/ayane-chat-bot/releases/download/v1.2.0/ayane-chat-bot-v1.2.0.tar.gz
+docker load -i ayane-chat-bot-v1.2.0.tar.gz
 
 docker run -d \
   --name ayane \
   --env-file .env \
   -v ayane-data:/app/data \
   --restart unless-stopped \
-  ayane-qq-bot:v1.1.0
+  ayane-chat-bot:v1.2.0
 ```
 
-`-v ayane-data:/app/data` 用于持久化记忆文件，删除重建容器后上下文和重要事项不会丢失。
+`-v ayane-data:/app/data` 用于持久化记忆文件，删除重建容器后上下文、摘要和重要事项不会丢失。
 
 本地运行：
 
@@ -71,22 +90,27 @@ python app.py
 
 | 变量 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `QQ_APPID` | 是 | - | QQ 机器人 AppID |
-| `QQ_SECRET` | 是 | - | QQ 机器人 AppSecret |
-| `DEEPSEEK_API_KEY` | 是 | - | DeepSeek API Key（使用自定义平台时可不填） |
-| `API_KEY` | 否 | - | 自定义平台 Key，填写后覆盖 `DEEPSEEK_API_KEY` |
-| `API_BASE_URL` | 否 | `https://api.deepseek.com` | 自定义平台地址，自动拼接 `/chat/completions` |
-| `API_MODEL` | 否 | `deepseek-flash` | 模型名称 |
-| `DEEPSEEK_THINKING` | 否 | `disabled` | 模型原生 thinking 开关，`enabled` 时思考 token 与正文共用额度，容易导致空回复 |
+| `QQ_APPID` | 二选一 | - | QQ 机器人 AppID，填写后 `QQ_SECRET` 也要同时填写 |
+| `QQ_SECRET` | 二选一 | - | QQ 机器人 AppSecret |
+| `TELEGRAM_BOT_TOKEN` | 二选一 | - | Telegram Bot Token，也兼容 `TELEGRAM_TOKEN` |
+| `TELEGRAM_API_BASE` | 否 | `https://api.telegram.org` | Telegram Bot API 地址，自建 API 服务器时可修改 |
+| `API_KEY` | 是 | - | AI 平台 API Key，兼容旧变量 `DEEPSEEK_API_KEY`（`API_KEY` 优先） |
+| `API_BASE_URL` | 否 | `https://api.deepseek.com` | OpenAI 兼容平台地址，自动拼接 `/chat/completions`，兼容 `DEEPSEEK_BASE_URL` |
+| `API_MODEL` | 否 | `deepseek-flash` | 模型名称，兼容 `DEEPSEEK_MODEL` |
+| `AI_THINKING` | 否 | `disabled` | 模型原生 thinking 开关，兼容 `DEEPSEEK_THINKING`；`enabled` 时思考 token 会与正文共用额度，容易导致空回复 |
 | `AI_DECIDE_REPLY` | 否 | `true` | 是否让模型决定回不回；`false` 则必回 |
 | `GROUP_AMBIENT_REPLY` | 否 | `true` | 群内未点名时是否交给模型判断并主动接话；`false` 则跳过不花 token |
 | `AMBIENT_COOLDOWN` | 否 | `15` | 同一群两次主动判断的最小间隔（秒），防止刷屏和持续消耗额度 |
-| `HISTORY_TURNS` | 否 | `8` | 每个会话在记忆文件中保留的对话轮数（一轮 = 用户 + Ayane 两条），`0` 表示关闭上下文 |
+| `HISTORY_TURNS` | 否 | `8` | 每个会话保留的近期对话轮数（一轮 = 用户 + Ayane 两条），`0` 表示关闭近期上下文 |
 | `MAX_INPUT_CHARS` | 否 | `500` | 单条用户消息进入模型的最大字符数 |
+| `SUMMARY_MAX_CHARS` | 否 | `800` | 单会话合并后的长期摘要最大字符数 |
+| `SUMMARY_BATCH_CHARS` | 否 | `300` | 待压缩旧对话达到多少字符（或约半个上下文窗口）时触发一次 AI 总结 |
 | `MEMORY_FILE` | 否 | `data/memory.json` | 单文件记忆路径 |
 | `QQ_SANDBOX` | 否 | `false` | 使用 QQ 沙箱环境时设为 `true` |
 
-## 关于群聊
+`QQ_APPID` + `QQ_SECRET` 与 `TELEGRAM_BOT_TOKEN` 至少填写一组；只填一半 QQ 凭据会直接报配置错误。
+
+## 关于 QQ 群聊
 
 QQ 官方平台对群机器人有两条不同的消息通道：
 
@@ -95,8 +119,6 @@ QQ 官方平台对群机器人有两条不同的消息通道：
 | 默认（仅 @） | `GROUP_AT_MESSAGE_CREATE` | 被 @ 时回复 |
 | 开启「获取群内全部消息」 | `GROUP_MESSAGE_CREATE` | 全量消息；被 @ 或叫「Ayane」「绫音」直接回复，其余交给 AI 判断是否主动接话 |
 
-主动发言的节流：未点名的群消息在本地先过一道检查（内容至少 2 字、同一群两次判断间隔不小于 `AMBIENT_COOLDOWN` 秒），通过后才调用 API，由模型在 JSON 中决定 `send=true/false`。想完全关闭可设 `GROUP_AMBIENT_REPLY=false`。
-
 注意事项：
 
 - 机器人必须在群内，且被 `@` 才会触发默认通道
@@ -104,22 +126,41 @@ QQ 官方平台对群机器人有两条不同的消息通道：
 - 被动回复有效期 5 分钟，只能回复刚收到的那条消息
 - 群成员昵称来自事件体的 `author.member_nickname` / `author.username`，无需额外接口
 
+## 关于 Telegram
+
+Telegram 适配使用 Bot API 长轮询（`getMe` / `getUpdates` / `sendMessage`），不需要配置 Webhook、域名或入站端口，容器只需能访问 Telegram API。
+
+- 私聊：所有文本消息都直接交给 Ayane
+- 群聊：消息 `@机器人用户名`、回复 Ayane 的消息、或内容包含「Ayane」「绫音」时视为点名，直接回复；其余消息按 `GROUP_AMBIENT_REPLY` / `AMBIENT_COOLDOWN` 规则决定是否主动接话
+- 群聊上下文里的发言人使用 Telegram 的 `first_name` + `last_name`（没有时退回 `@username` 或 `tg` 尾号）
+- 机器人自己的消息会被忽略，避免自我循环
+- 会话键为 `telegram:{chat_id}`，QQ 与 Telegram 的上下文独立；`important` 长期记忆共享
+
+Telegram 群默认开启 Privacy Mode，机器人只能收到 @ 它的消息。想让 Ayane 读取群内全部消息、主动判断是否接话：
+
+1. 在 @BotFather 中发送 `/setprivacy`，选择该机器人，设置为 `Disable`
+2. 将机器人移出群再重新拉入（或设为群管理员），让新隐私设置生效
+3. 确认 `/setprivacy` 或 BotFather 中没有限制群消息接收
+
 ## 工作方式
 
 ```text
-QQ 网关 (WebSocket)
-      │  GROUP_AT_MESSAGE_CREATE / GROUP_MESSAGE_CREATE / C2C_MESSAGE_CREATE ...
+QQ 网关 (WebSocket) / Telegram Bot API (长轮询)
+      │
       ▼
-  事件解析与去重 ──► 是否点名 ──► 本地节流
-                                   │
-                                   ▼
-              读取 data/memory.json（人设 / 格式 / 重要的事 / 本会话上下文）
-                                   │
-                                   ▼
-                         DeepSeek 单次请求 ──► 回复 / 沉默
-                                   │
-                                   ▼
-              写回记忆文件（追加本轮、压缩旧上下文、记录 remember）
+  平台事件解析与去重 ──► 是否点名 ──► 本地节流
+                                        │
+                                        ▼
+               读取 data/memory.json（人设 / 格式 / 重要的事 / 摘要 / 近期上下文）
+                                        │
+                                        ▼
+                          AI 模型单次请求 ──► 回复 / 沉默
+                                        │
+                                        ▼
+               写回记忆文件（追加本轮、记录 remember）
+                                        │
+                                        ▼
+          被挤出的旧对话进入待压缩队列 ──► 达到阈值时 AI 总结并合并进 summaries
 ```
 
 模型返回约定为（`thought` 在 `send` 之前，先思考再决定）：
@@ -140,7 +181,7 @@ QQ 网关 (WebSocket)
 
 被 @ 或私聊时，如果模型仍然选择沉默，会自动带上「必须回复」再问一次，避免该答不答。
 
-### 记忆文件
+### 记忆文件与伪无限上下文
 
 `data/memory.json` 是一个可读的 JSON 文件：
 
@@ -149,15 +190,24 @@ QQ 网关 (WebSocket)
   "persona": "你的网名是Ayane（绫音）……",
   "format": "按「先思考、再回答」的顺序输出一个 JSON 对象……",
   "important": ["对方叫小明，喜欢蓝色"],
+  "summaries": {
+    "group:xxxx": "之前群里聊过……（Ayane 整理的长期摘要）"
+  },
+  "pending": {
+    "group:xxxx": ["较早但尚未压缩的对话行"]
+  },
   "contexts": {
-    "c2c:xxxx": ["小明：在吗", "Ayane：在的，怎么啦？"]
+    "telegram:123": ["小明：在吗", "Ayane：在的，怎么啦？"]
   }
 }
 ```
 
-- 每次回复前都会从磁盘重新读取该文件，人设、格式、重要事项和本会话最近记录一并放进系统提示
-- 人设与格式规则以代码为准，升级后会自动同步；`important` 和 `contexts` 会保留
-- 每个会话最多保留 `HISTORY_TURNS` 轮（默认 8 轮，即 16 行），超出后丢弃最旧记录，实现简单压缩
+- 每个会话在 `contexts` 中最多保留 `HISTORY_TURNS` 轮（默认 8 轮，即 16 行）
+- 超出窗口被删除的旧行不会直接丢掉，而是进入 `pending` 待压缩队列
+- 当 `pending` 字数达到 `SUMMARY_BATCH_CHARS`（或行数达到约半个上下文窗口）时，调用 AI 把「已有摘要 + 新的旧对话片段」合并成新的 `summaries[会话]`，随后清空 `pending`；摘要长度限制在 `SUMMARY_MAX_CHARS` 内
+- 摘要失败或为空时保留 `pending`，下次继续重试，不会丢失旧对话
+- 每次回复前都会从磁盘重新读取该文件，把人设、重要事项、该会话摘要、本会话近期记录一并放进系统提示，因此可以持续对话而不怕上下文窗口被裁空
+- 人设与格式规则以代码为准，升级后会自动同步；`important`、`summaries`、`pending`、`contexts` 会保留
 - `important` 最多保留最近 20 条，`remember` 字段和上下文都会自动去重、限长
 - 上下文记录的是纯文本，便于阅读；JSON 格式规则固定在提示末尾，避免模型被历史文本带偏
 
@@ -166,22 +216,23 @@ QQ 网关 (WebSocket)
 - **JSON 模式空内容**：DeepSeek 官方文档说明 `response_format: json_object` 偶发返回空 `content`。遇到空内容时，仅本次请求关闭 JSON 模式重试并直接采用纯文本结果；下一条消息仍优先走 JSON 模式，不会永久退化成纯文本
 - **参数不兼容**：自定义 OpenAI 兼容平台若以 400 拒绝 `thinking` 或 `response_format`，会自动去掉对应参数后重试
 - **瞬时错误**：HTTP 429 / 5xx 或网络异常等待 1.5 秒重试一次；401 等鉴权错误不重试
-- **启动异常**：QQ 网关连接失败或运行中异常时自动等待 5 秒重建客户端，不会直接退出容器
+- **启动异常**：QQ 网关或 Telegram 轮询连接失败/运行异常时自动等待 5 秒（Telegram 轮询内部为 3 秒）重建连接，不会直接退出容器
 - **解析兜底**：兼容代码块、夹带说明文字、缺引号 key 等非严格输出；模型没返回 JSON 时把文本本身作为回复发送
 
 ### 省 token 建议
 
 额度紧张时可以：
 
-1. 将 `HISTORY_TURNS=0` 关闭上下文，或调低轮数
+1. 将 `HISTORY_TURNS=0` 关闭近期上下文，或调低轮数
 2. `GROUP_AMBIENT_REPLY=false` 或调大 `AMBIENT_COOLDOWN`，减少群聊主动判断次数
-3. 通过 `API_KEY` / `API_BASE_URL` / `API_MODEL` 切换到更便宜的中转或第三方模型
+3. 调大 `SUMMARY_BATCH_CHARS`，让摘要压缩更少触发；或调小 `SUMMARY_MAX_CHARS`
+4. 通过 `API_KEY` / `API_BASE_URL` / `API_MODEL` 切换到更便宜的中转或第三方模型
 
 ## 项目结构
 
 ```text
-app.py            机器人全部逻辑（配置、事件、模型调用、记忆）
-tests/test_app.py 单元测试（24 项）
+app.py            机器人全部逻辑（配置、QQ/Telegram 接入、模型调用、单文件记忆与摘要）
+tests/test_app.py 单元测试（32 项）
 Dockerfile        镜像构建
 compose.yaml      一键启动（已挂载 ayane-data 卷）
 requirements.txt  Python 依赖
@@ -205,20 +256,26 @@ docker compose logs -f ayane
 
 | 日志 | 含义 |
 | --- | --- |
-| `收到群聊@消息 ... 点名=True` | 事件已到达 |
+| `收到群聊@，会话=... 点名=True` | QQ 事件已到达 |
+| `收到 Telegram 更新，会话=... 点名=...` | Telegram 消息已到达 |
 | `AI 选择不回复` | 模型判断不需要回复 |
 | `收到群消息 ... 点名=False` | 未点名的群聊进入主动发言判断 |
 | `已回复，类型=...` | 发送成功 |
 | `记住：...` | 本轮 `remember` 已追加到记忆文件的重要事项 |
+| `已将 N 条旧对话压缩进记忆摘要` | 超出上下文窗口的旧对话已被 AI 总结进 `summaries` |
+| `压缩旧对话失败` | 摘要请求失败，待压缩片段已保留，下次会重试 |
 | `读取记忆文件失败` | 文件损坏或无权限，会沿用内存中的记忆继续运行 |
 | `模型返回空内容 ... 关闭 JSON 模式重试本次请求` | 本次请求降级为纯文本，下一条仍用 JSON 模式 |
 | `模型返回空内容 ... 关闭 thinking 重试` | thinking 占用了输出额度 |
 | `模型未返回 JSON，按纯文本回复处理` | 模型没守格式，但内容已正常发出 |
 | `平台不接受 thinking 参数` | 自定义平台不支持该字段，已自动省略 |
-| `机器人连接或运行异常，5 秒后重建连接` | QQ 网关或网络抖动，正在自动重连 |
-| `DeepSeek 返回 HTTP 503，1.5 秒后重试一次` | 瞬时故障，正在重试 |
-| 完全没有日志 | 检查是否 @、沙箱配置、机器人是否上线 |
-| `11253` / `应用无接口访问权限` | 调用了需要白名单的接口 |
+| `QQ 机器人连接或运行异常，5 秒后重建连接` | QQ 网关或网络抖动，正在自动重连 |
+| `Telegram 机器人连接或运行异常，5 秒后重建连接` | Telegram 连接异常，正在自动重连 |
+| `Telegram 轮询失败，3 秒后重试` | 长轮询临时网络错误，会自动继续 |
+| `AI 模型返回 HTTP 503，1.5 秒后重试一次` | 模型平台瞬时故障，正在重试 |
+| 完全没有日志（QQ） | 检查是否 @、沙箱配置、机器人是否上线 |
+| 完全没有日志（Telegram 群） | 检查群隐私模式是否关闭、是否 @ 机器人或叫名字 |
+| `11253` / `应用无接口访问权限`（QQ） | 调用了需要白名单的接口 |
 
 ## 许可
 

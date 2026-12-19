@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -42,27 +43,24 @@ AMBIENT_RULES = """
 
 
 
-def _required(name: str) -> str:
-    value = os.getenv(name, "").strip()
-    if not value:
-        raise ValueError(f"缺少环境变量 {name}")
-    return value
-
-
 @dataclass(frozen=True)
 class Settings:
     qq_appid: str
     qq_secret: str
-    deepseek_api_key: str
-    deepseek_base_url: str = "https://api.deepseek.com"
-    deepseek_model: str = "deepseek-flash"
-    deepseek_thinking: str = "disabled"
+    api_key: str
+    api_base_url: str = "https://api.deepseek.com"
+    api_model: str = "deepseek-flash"
+    ai_thinking: str = "disabled"
+    telegram_token: str = ""
+    telegram_api_base: str = "https://api.telegram.org"
     ai_decide_reply: bool = True
     group_ambient_reply: bool = True
     ambient_cooldown: int = 15
     history_turns: int = 8
     max_input_chars: int = 500
     memory_file: str = "data/memory.json"
+    summary_max_chars: int = 800
+    summary_batch_chars: int = 300
     qq_sandbox: bool = False
 
     @classmethod
@@ -74,8 +72,15 @@ class Settings:
                     return value
             return default
 
-        qq_appid = _required("QQ_APPID")
-        qq_secret = _required("QQ_SECRET")
+        qq_appid = first("QQ_APPID")
+        qq_secret = first("QQ_SECRET")
+        telegram_token = first("TELEGRAM_BOT_TOKEN", "TELEGRAM_TOKEN")
+        if bool(qq_appid) != bool(qq_secret):
+            raise ValueError("QQ_APPID 与 QQ_SECRET 需要同时填写")
+        if not telegram_token and not (qq_appid and qq_secret):
+            raise ValueError(
+                "缺少平台凭据：需要 QQ_APPID + QQ_SECRET，或 TELEGRAM_BOT_TOKEN"
+            )
         api_key = first("API_KEY", "DEEPSEEK_API_KEY")
         if not api_key:
             raise ValueError("缺少环境变量 API_KEY 或 DEEPSEEK_API_KEY")
@@ -83,28 +88,34 @@ class Settings:
         return cls(
             qq_appid=qq_appid,
             qq_secret=qq_secret,
-            deepseek_api_key=api_key,
-            deepseek_base_url=first(
+            api_key=api_key,
+            api_base_url=first(
                 "API_BASE_URL", "DEEPSEEK_BASE_URL", default="https://api.deepseek.com"
             ).rstrip("/"),
-            deepseek_model=first(
-                "API_MODEL", "DEEPSEEK_MODEL", default="deepseek-flash"
-            ),
-            deepseek_thinking=_thinking_mode(),
+            api_model=first("API_MODEL", "DEEPSEEK_MODEL", default="deepseek-flash"),
+            ai_thinking=_thinking_mode(),
+            telegram_token=telegram_token,
+            telegram_api_base=first(
+                "TELEGRAM_API_BASE", default="https://api.telegram.org"
+            ).rstrip("/"),
             ai_decide_reply=env_bool("AI_DECIDE_REPLY", True),
             group_ambient_reply=env_bool("GROUP_AMBIENT_REPLY", True),
             ambient_cooldown=env_int("AMBIENT_COOLDOWN", 15, minimum=0, maximum=600),
             history_turns=env_int("HISTORY_TURNS", 8, minimum=0, maximum=50),
             max_input_chars=env_int("MAX_INPUT_CHARS", 500, minimum=1, maximum=4000),
             memory_file=first("MEMORY_FILE", default="data/memory.json"),
+            summary_max_chars=env_int("SUMMARY_MAX_CHARS", 800, minimum=100, maximum=4000),
+            summary_batch_chars=env_int("SUMMARY_BATCH_CHARS", 300, minimum=50, maximum=4000),
             qq_sandbox=env_bool("QQ_SANDBOX", False),
         )
 
 
 def _thinking_mode() -> str:
-    value = os.getenv("DEEPSEEK_THINKING", "disabled").strip().lower()
+    value = (
+        os.getenv("AI_THINKING") or os.getenv("DEEPSEEK_THINKING") or "disabled"
+    ).strip().lower()
     if value not in {"enabled", "disabled"}:
-        raise ValueError("DEEPSEEK_THINKING 必须是 enabled 或 disabled")
+        raise ValueError("AI_THINKING（或 DEEPSEEK_THINKING）必须是 enabled 或 disabled")
     return value
 
 
@@ -157,7 +168,7 @@ def parse_decision(content: str, always_reply: bool = False) -> Decision:
         return Decision(send=False, message="")
 
     if not isinstance(data.get("send"), bool):
-        raise ValueError(f"DeepSeek 未返回有效的 send 字段：{text[:120]}")
+        raise ValueError(f"AI 模型未返回有效的 send 字段：{text[:120]}")
 
     thought = data.get("thought")
     thought = thought.strip() if isinstance(thought, str) else ""
@@ -167,15 +178,15 @@ def parse_decision(content: str, always_reply: bool = False) -> Decision:
 
     message = data.get("message", "")
     if not isinstance(message, str):
-        raise ValueError("DeepSeek 未返回有效的 message 字符串")
+        raise ValueError("AI 模型未返回有效的 message 字符串")
     message = message.strip()
 
     if always_reply:
         if not message:
-            raise ValueError("DeepSeek 返回了空回复")
+            raise ValueError("AI 模型返回了空回复")
         return Decision(send=True, message=message, thought=thought, remember=remember)
     if data["send"] and not message:
-        raise ValueError("DeepSeek 选择回复但内容为空")
+        raise ValueError("AI 模型选择回复但内容为空")
     if not data["send"]:
         return Decision(send=False, message="", thought=thought, remember=remember)
     return Decision(send=True, message=message, thought=thought, remember=remember)
@@ -256,7 +267,7 @@ ConnectionState.parse_group_at_message_create = _parse_group_at_message_create
 
 
 class MemoryStore:
-    """单文件记忆：人设、JSON 格式、重要事项、各会话压缩上下文。"""
+    """单文件记忆：人设、JSON 格式、重要事项、历史摘要与会话上下文。"""
 
     def __init__(
         self,
@@ -264,11 +275,16 @@ class MemoryStore:
         history_turns: int,
         max_conversations: int = 50,
         max_important: int = 20,
+        summary_max_chars: int = 800,
+        summary_batch_chars: int = 300,
     ) -> None:
         self.path = Path(path)
         self.max_context_lines = max(0, history_turns * 2)
         self.max_conversations = max_conversations
         self.max_important = max_important
+        self.summary_max_chars = summary_max_chars
+        self.summary_batch_chars = summary_batch_chars
+        self._lock = threading.RLock()
         self._data = self._default()
         self.read()
         self._save()
@@ -278,6 +294,8 @@ class MemoryStore:
             "persona": PERSONA_PROMPT,
             "format": OUTPUT_RULES.strip(),
             "important": [],
+            "summaries": {},
+            "pending": {},
             "contexts": {},
         }
 
@@ -285,6 +303,8 @@ class MemoryStore:
         base = self._default()
         important: list[str] = []
         contexts: dict[str, list[str]] = {}
+        summaries: dict[str, str] = {}
+        pending: dict[str, list[str]] = {}
         if isinstance(data, dict):
             raw_important = data.get("important")
             if isinstance(raw_important, list):
@@ -305,11 +325,26 @@ class MemoryStore:
                         cleaned = []
                     if cleaned:
                         contexts[key] = cleaned
+            raw_summaries = data.get("summaries")
+            if isinstance(raw_summaries, dict):
+                for key, value in raw_summaries.items():
+                    if isinstance(key, str) and isinstance(value, str) and value.strip():
+                        summaries[key] = value.strip()[: self.summary_max_chars]
+            raw_pending = data.get("pending")
+            if isinstance(raw_pending, dict):
+                for key, lines in raw_pending.items():
+                    if not isinstance(key, str) or not isinstance(lines, list):
+                        continue
+                    cleaned = [line for line in lines if isinstance(line, str)]
+                    if cleaned and self.max_context_lines:
+                        pending[key] = cleaned[-200:]
         return {
             # 人设与 JSON 格式始终以当前代码为准，避免升级后沿用旧规则
             "persona": base["persona"],
             "format": base["format"],
             "important": important[-self.max_important :],
+            "summaries": dict(list(summaries.items())[-self.max_conversations :]),
+            "pending": dict(list(pending.items())[-self.max_conversations :]),
             "contexts": dict(list(contexts.items())[-self.max_conversations :]),
         }
 
@@ -325,39 +360,46 @@ class MemoryStore:
 
     def read(self) -> dict:
         """回复前从磁盘重新读取，保证用的是最新记忆。"""
-        loaded = self._load_file()
-        if loaded is not None:
-            self._data = self._normalize(loaded)
-        return self._data
+        with self._lock:
+            loaded = self._load_file()
+            if loaded is not None:
+                self._data = self._normalize(loaded)
+            return self._data
 
     def _save(self) -> None:
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            temp = self.path.with_name(self.path.name + ".tmp")
-            temp.write_text(
-                json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            os.replace(temp, self.path)
-        except OSError as exc:
-            logger.warning("写入记忆文件失败（%s）：%s", self.path, exc)
+        with self._lock:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                temp = self.path.with_name(self.path.name + ".tmp")
+                temp.write_text(
+                    json.dumps(self._data, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                os.replace(temp, self.path)
+            except OSError as exc:
+                logger.warning("写入记忆文件失败（%s）：%s", self.path, exc)
 
     def render(self, conversation_key: str) -> str:
-        data = self.read()
-        parts = ["【你的人设】\n" + data["persona"]]
-        if data["important"]:
-            parts.append(
-                "【Ayane 认为重要的事】\n"
-                + "\n".join(f"- {item}" for item in data["important"])
-            )
-        context = data["contexts"].get(conversation_key) or []
-        if context:
-            parts.append(
-                "【本会话最近的聊天记录（仅供回忆，不要模仿成回复格式）】\n"
-                + "\n".join(context)
-            )
-        # 格式规则放在最后，确保模型始终按 JSON 协议输出
-        parts.append("【回复格式】\n" + data["format"])
-        return "\n\n".join(parts)
+        with self._lock:
+            data = self.read()
+            parts = ["【你的人设】\n" + data["persona"]]
+            if data["important"]:
+                parts.append(
+                    "【Ayane 认为重要的事】\n"
+                    + "\n".join(f"- {item}" for item in data["important"])
+                )
+            summary = data["summaries"].get(conversation_key)
+            if summary:
+                parts.append("【更早对话的摘要（你之前整理的记忆）】\n" + summary)
+            context = data["contexts"].get(conversation_key) or []
+            if context:
+                parts.append(
+                    "【本会话最近的聊天记录（仅供回忆，不要模仿成回复格式）】\n"
+                    + "\n".join(context)
+                )
+            # 格式规则放在最后，确保模型始终按 JSON 协议输出
+            parts.append("【回复格式】\n" + data["format"])
+            return "\n\n".join(parts)
 
     def append_exchange(
         self,
@@ -366,33 +408,68 @@ class MemoryStore:
         assistant_line: Optional[str] = None,
         remember: str = "",
     ) -> None:
-        self.read()
-        if self.max_context_lines:
-            lines = list(self._data["contexts"].get(conversation_key, []))
-            lines.append(user_line)
-            if assistant_line:
-                lines.append(f"Ayane：{assistant_line}")
-            lines = lines[-self.max_context_lines :]
-            self._data["contexts"].pop(conversation_key, None)
-            self._data["contexts"][conversation_key] = lines
-            while len(self._data["contexts"]) > self.max_conversations:
-                oldest = next(iter(self._data["contexts"]))
-                del self._data["contexts"][oldest]
-        remember = remember.strip()[:120]
-        if remember and remember not in self._data["important"]:
-            self._data["important"].append(remember)
-            self._data["important"] = self._data["important"][-self.max_important :]
-        self._save()
+        with self._lock:
+            self.read()
+            if self.max_context_lines:
+                lines = list(self._data["contexts"].get(conversation_key, []))
+                lines.append(user_line)
+                if assistant_line:
+                    lines.append(f"Ayane：{assistant_line}")
+                if len(lines) > self.max_context_lines:
+                    dropped = lines[: -self.max_context_lines]
+                    lines = lines[-self.max_context_lines :]
+                    pending = list(self._data["pending"].get(conversation_key, []))
+                    pending.extend(dropped)
+                    self._data["pending"].pop(conversation_key, None)
+                    self._data["pending"][conversation_key] = pending[-200:]
+                self._data["contexts"].pop(conversation_key, None)
+                self._data["contexts"][conversation_key] = lines
+                while len(self._data["contexts"]) > self.max_conversations:
+                    oldest = next(iter(self._data["contexts"]))
+                    del self._data["contexts"][oldest]
+                    self._data["summaries"].pop(oldest, None)
+                    self._data["pending"].pop(oldest, None)
+            remember = remember.strip()[:120]
+            if remember and remember not in self._data["important"]:
+                self._data["important"].append(remember)
+                self._data["important"] = self._data["important"][-self.max_important :]
+            self._save()
+
+    def prepare_summary(self, conversation_key: str) -> tuple[str, list[str]]:
+        """返回待压缩的旧摘要与溢出对话；未到批量阈值时返回空列表。"""
+        with self._lock:
+            data = self.read()
+            pending = list(data["pending"].get(conversation_key, []))
+            if not pending:
+                return "", []
+            chars = sum(len(line) + 1 for line in pending)
+            threshold_lines = max(4, self.max_context_lines // 2)
+            if chars < self.summary_batch_chars and len(pending) < threshold_lines:
+                return "", []
+            return data["summaries"].get(conversation_key, ""), pending
+
+    def apply_summary(self, conversation_key: str, summary: str) -> None:
+        with self._lock:
+            self.read()
+            text = (summary or "").strip()[: self.summary_max_chars]
+            if text:
+                self._data["summaries"].pop(conversation_key, None)
+                self._data["summaries"][conversation_key] = text
+                while len(self._data["summaries"]) > self.max_conversations:
+                    oldest = next(iter(self._data["summaries"]))
+                    del self._data["summaries"][oldest]
+            self._data["pending"].pop(conversation_key, None)
+            self._save()
 
 
 class ApiError(RuntimeError):
     def __init__(self, status: int, body: str) -> None:
         self.status = status
         self.body = body
-        super().__init__(f"DeepSeek API 返回 HTTP {status}: {body[:300]}")
+        super().__init__(f"AI 模型 API 返回 HTTP {status}: {body[:300]}")
 
 
-class DeepSeekChat:
+class AIChat:
     def __init__(self, settings: Settings, memory: MemoryStore) -> None:
         self.settings = settings
         self.memory = memory
@@ -438,7 +515,7 @@ class DeepSeekChat:
 
         if not text.strip():
             raise RuntimeError(
-                f"模型返回空内容，finish_reason={finish}，请检查 DEEPSEEK_THINKING / max_tokens"
+                f"模型返回空内容，finish_reason={finish}，请检查 AI_THINKING / max_tokens"
             )
 
         always_reply = must_reply or not self.settings.ai_decide_reply
@@ -452,9 +529,37 @@ class DeepSeekChat:
             text, finish, _ = await self._complete(payload)
             return parse_decision(text, always_reply=always_reply)
 
+    async def summarize(self, old_summary: str, lines: list[str]) -> str:
+        system_prompt = (
+            "你正在为 Ayane（绫音）整理聊天记忆。请把【已有摘要】和【新的对话片段】"
+            f"合并成一段简明摘要，保留人物、关系、约定、喜好、重要事件和未完成的话题，"
+            f"去掉寒暄与重复内容，不超过{self.settings.summary_max_chars}字。"
+            "使用第三人称客观记录，只输出摘要正文，不要 JSON、标题或解释。"
+        )
+        user_content = (
+            f"【已有摘要】\n{old_summary or '（暂无）'}\n\n"
+            "【新的对话片段】\n" + "\n".join(lines)
+        )
+        payload = {
+            "model": self.settings.api_model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": 0.3,
+            "max_tokens": min(1200, self.settings.summary_max_chars + 200),
+            "stream": False,
+        }
+        if self._send_thinking:
+            payload["thinking"] = {"type": self.settings.ai_thinking}
+        text, finish, _ = await self._complete(payload)
+        if not text.strip():
+            raise RuntimeError(f"摘要模型返回空内容，finish_reason={finish}")
+        return text.strip()
+
     def _build_payload(self, system_prompt: str, content: str) -> dict:
         payload = {
-            "model": self.settings.deepseek_model,
+            "model": self.settings.api_model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": content},
@@ -465,7 +570,7 @@ class DeepSeekChat:
             "response_format": {"type": "json_object"},
         }
         if self._send_thinking:
-            payload["thinking"] = {"type": self.settings.deepseek_thinking}
+            payload["thinking"] = {"type": self.settings.ai_thinking}
         return payload
 
     async def _complete(self, payload: dict) -> tuple[str, Optional[str], bool]:
@@ -502,19 +607,19 @@ class DeepSeekChat:
         except ApiError as exc:
             if exc.status != 429 and exc.status < 500:
                 raise
-            logger.warning("DeepSeek 返回 HTTP %s，1.5 秒后重试一次", exc.status)
+            logger.warning("AI 模型返回 HTTP %s，1.5 秒后重试一次", exc.status)
         except RuntimeError:
-            logger.warning("请求 DeepSeek 失败，1.5 秒后重试一次")
+            logger.warning("请求 AI 模型失败，1.5 秒后重试一次")
         await asyncio.sleep(1.5)
         return await self._request(payload)
 
     async def _request(self, payload: dict) -> dict:
         session = await self._get_session()
         headers = {
-            "Authorization": f"Bearer {self.settings.deepseek_api_key}",
+            "Authorization": f"Bearer {self.settings.api_key}",
             "Content-Type": "application/json",
         }
-        url = self.settings.deepseek_base_url + "/chat/completions"
+        url = self.settings.api_base_url + "/chat/completions"
         try:
             async with session.post(url, json=payload, headers=headers) as response:
                 body = await response.text()
@@ -522,7 +627,7 @@ class DeepSeekChat:
                     raise ApiError(response.status, body)
                 return json.loads(body)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            raise RuntimeError(f"请求 DeepSeek 失败：{exc}") from exc
+            raise RuntimeError(f"请求 AI 模型失败：{exc}") from exc
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -536,66 +641,17 @@ class DeepSeekChat:
             await self._session.close()
 
 
-class AyaneBot(botpy.Client):
-    def __init__(self, settings: Settings) -> None:
-        intents = botpy.Intents(
-            public_messages=True,
-            public_guild_messages=True,
-            direct_message=True,
-        )
-        super().__init__(
-            intents=intents,
-            is_sandbox=settings.qq_sandbox,
-            bot_log=None,
-            ext_handlers=False,
-        )
+class ChatEngine:
+    """QQ 与 Telegram 共用的消息处理：去重、主动发言节流、回复判断与记忆更新。"""
+
+    def __init__(self, settings: Settings, memory: MemoryStore, ai) -> None:
         self.settings = settings
-        self.memory = MemoryStore(settings.memory_file, settings.history_turns)
-        self.ai = DeepSeekChat(settings, self.memory)
+        self.memory = memory
+        self.ai = ai
         self._seen_message_ids: OrderedDict[str, None] = OrderedDict()
         self._ambient_last: OrderedDict[str, float] = OrderedDict()
 
-    async def on_ready(self) -> None:
-        logger.info("Ayane 已连接 QQ，开始接收消息")
-
-    async def on_at_message_create(self, message: Message) -> None:
-        await self._handle(message, f"channel:{message.channel_id}", "频道@")
-
-    async def on_direct_message_create(self, message: DirectMessage) -> None:
-        await self._handle(message, f"channel-dm:{message.channel_id}", "频道私信")
-
-    async def on_group_at_message_create(self, message: GroupMessageEvent) -> None:
-        await self._handle(
-            message,
-            self._group_key(message),
-            "群聊@",
-            direct=True,
-            speaker=message.name,
-        )
-
-    async def on_group_message_create(self, message: GroupMessageEvent) -> None:
-        direct = message.addressed_to_bot or self._called_by_name(message.content)
-        await self._handle(
-            message,
-            self._group_key(message),
-            "群消息",
-            direct=direct,
-            speaker=message.name,
-        )
-
-    async def on_c2c_message_create(self, message: C2CMessage) -> None:
-        await self._handle(message, f"c2c:{message.author.user_openid}", "私聊")
-
-    @staticmethod
-    def _group_key(message) -> str:
-        return f"group:{message.group_openid}"
-
-    @staticmethod
-    def _called_by_name(content: str) -> bool:
-        lowered = content.lower()
-        return "ayane" in lowered or "绫音" in content
-
-    async def _handle(
+    async def handle(
         self,
         message,
         conversation_key: str,
@@ -643,6 +699,7 @@ class AyaneBot(botpy.Client):
                     conversation_key, utterance, None, decision.remember
                 )
                 logger.info("AI 选择不回复，类型=%s，会话=%s", label, conversation_key)
+                await self._maybe_summarize(conversation_key)
                 return
 
             await message.reply(content=decision.message)
@@ -650,9 +707,33 @@ class AyaneBot(botpy.Client):
                 conversation_key, utterance, decision.message, decision.remember
             )
             logger.info("已回复，类型=%s，会话=%s，内容=%s", label, conversation_key, decision.message)
+            await self._maybe_summarize(conversation_key)
         except Exception as exc:
             logger.exception("消息处理失败，类型=%s，会话=%s", label, conversation_key)
             logger.error("失败原因：%s", exc)
+
+    async def _maybe_summarize(self, conversation_key: str) -> None:
+        """把被挤出上下文的旧对话交给 AI 合并进单文件记忆里的摘要。"""
+        old_summary, pending = self.memory.prepare_summary(conversation_key)
+        if not pending:
+            return
+        try:
+            summary = await self.ai.summarize(old_summary, pending)
+        except Exception as exc:
+            logger.warning(
+                "压缩旧对话失败，保留 %d 条待压缩记录下次重试：%s", len(pending), exc
+            )
+            return
+        if not summary.strip():
+            logger.warning("摘要结果为空，保留待压缩记录下次重试")
+            return
+        self.memory.apply_summary(conversation_key, summary)
+        logger.info(
+            "已将 %d 条旧对话压缩进记忆摘要，会话=%s，摘要=%s",
+            len(pending),
+            conversation_key,
+            summary[:80],
+        )
 
     def _allow_ambient(self, conversation_key: str, content: str) -> bool:
         """群聊未点名时的本地节流：限制主动发言频率，避免每条消息都消耗 token。"""
@@ -681,9 +762,322 @@ class AyaneBot(botpy.Client):
             self._seen_message_ids.popitem(last=False)
         return False
 
+
+class AyaneBot(botpy.Client):
+    def __init__(
+        self,
+        settings: Settings,
+        memory: Optional[MemoryStore] = None,
+        ai: Optional[AIChat] = None,
+    ) -> None:
+        intents = botpy.Intents(
+            public_messages=True,
+            public_guild_messages=True,
+            direct_message=True,
+        )
+        super().__init__(
+            intents=intents,
+            is_sandbox=settings.qq_sandbox,
+            bot_log=None,
+            ext_handlers=False,
+        )
+        self.settings = settings
+        shared_memory = memory or MemoryStore(
+            settings.memory_file,
+            settings.history_turns,
+            summary_max_chars=settings.summary_max_chars,
+            summary_batch_chars=settings.summary_batch_chars,
+        )
+        self.engine = ChatEngine(
+            settings, shared_memory, ai or AIChat(settings, shared_memory)
+        )
+
+    @property
+    def memory(self) -> MemoryStore:
+        return self.engine.memory
+
+    @memory.setter
+    def memory(self, value: MemoryStore) -> None:
+        self.engine.memory = value
+
+    @property
+    def ai(self):
+        return self.engine.ai
+
+    @ai.setter
+    def ai(self, value) -> None:
+        self.engine.ai = value
+
+    async def on_ready(self) -> None:
+        logger.info("Ayane 已连接 QQ，开始接收消息")
+
+    async def on_at_message_create(self, message: Message) -> None:
+        await self._handle(message, f"channel:{message.channel_id}", "频道@")
+
+    async def on_direct_message_create(self, message: DirectMessage) -> None:
+        await self._handle(message, f"channel-dm:{message.channel_id}", "频道私信")
+
+    async def on_group_at_message_create(self, message: GroupMessageEvent) -> None:
+        await self._handle(
+            message,
+            self._group_key(message),
+            "群聊@",
+            direct=True,
+            speaker=message.name,
+        )
+
+    async def on_group_message_create(self, message: GroupMessageEvent) -> None:
+        direct = message.addressed_to_bot or self._called_by_name(message.content)
+        await self._handle(
+            message,
+            self._group_key(message),
+            "群消息",
+            direct=direct,
+            speaker=message.name,
+        )
+
+    async def on_c2c_message_create(self, message: C2CMessage) -> None:
+        await self._handle(message, f"c2c:{message.author.user_openid}", "私聊")
+
+    @staticmethod
+    def _group_key(message) -> str:
+        return f"group:{message.group_openid}"
+
+    @staticmethod
+    def _called_by_name(content: str) -> bool:
+        return called_by_name(content)
+
+    async def _handle(
+        self,
+        message,
+        conversation_key: str,
+        label: str,
+        direct: bool = True,
+        speaker: Optional[str] = None,
+    ) -> None:
+        await self.engine.handle(
+            message, conversation_key, label, direct=direct, speaker=speaker
+        )
+
     async def close(self) -> None:
         await self.ai.close()
         await super().close()
+
+
+class TelegramMessage:
+    """把 Telegram 消息包装成与 QQ 事件一致的 reply(content=...) 接口。"""
+
+    def __init__(
+        self, bot: "TelegramBot", chat_id, message_id, content: str
+    ) -> None:
+        self._bot = bot
+        self.chat_id = chat_id
+        self._reply_to = message_id
+        self.id = f"telegram:{chat_id}:{message_id}"
+        self.content = content
+
+    async def reply(self, **kwargs) -> None:
+        await self._bot.send_message(
+            self.chat_id, kwargs.get("content", ""), reply_to=self._reply_to
+        )
+
+
+class TelegramBot:
+    """Telegram Bot API 长轮询适配，无需公网端口或 Webhook。"""
+
+    def __init__(
+        self,
+        settings: Settings,
+        memory: Optional[MemoryStore] = None,
+        ai: Optional[AIChat] = None,
+    ) -> None:
+        self.settings = settings
+        self.memory = memory or MemoryStore(
+            settings.memory_file,
+            settings.history_turns,
+            summary_max_chars=settings.summary_max_chars,
+            summary_batch_chars=settings.summary_batch_chars,
+        )
+        self.engine = ChatEngine(
+            settings, self.memory, ai or AIChat(settings, self.memory)
+        )
+        self.username = ""
+        self.bot_id: Optional[int] = None
+        self._offset: Optional[int] = None
+        self._session: Optional[aiohttp.ClientSession] = None
+        self._closed = False
+
+    @property
+    def ai(self):
+        return self.engine.ai
+
+    @ai.setter
+    def ai(self, value) -> None:
+        self.engine.ai = value
+
+    def _api_url(self, method: str) -> str:
+        return (
+            f"{self.settings.telegram_api_base}/bot"
+            f"{self.settings.telegram_token}/{method}"
+        )
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=60)
+            )
+        return self._session
+
+    async def _api(self, method: str, **params):
+        session = await self._get_session()
+        url = self._api_url(method)
+        try:
+            async with session.post(url, json=params) as response:
+                status = response.status
+                body = await response.text()
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            raise RuntimeError(f"请求 Telegram API 失败（{method}）：{exc}") from exc
+        if status != 200:
+            raise RuntimeError(
+                f"Telegram API 返回 HTTP {status}（{method}）：{body[:300]}"
+            )
+        try:
+            data = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"Telegram API 返回非 JSON（{method}）：{body[:300]}"
+            ) from exc
+        if not data.get("ok", False):
+            raise RuntimeError(
+                f"Telegram API 错误（{method}）：{data.get('description', body[:300])}"
+            )
+        return data.get("result")
+
+    async def send_message(
+        self, chat_id, text: str, reply_to: Optional[int] = None
+    ) -> None:
+        text = (text or "").strip()
+        if not text:
+            return
+        payload = {
+            "chat_id": chat_id,
+            "text": text[:4096],
+        }
+        if reply_to is not None:
+            payload["reply_to_message_id"] = reply_to
+            payload["allow_sending_without_reply"] = True
+        await self._api("sendMessage", **payload)
+
+    async def run_forever(self) -> None:
+        me = await self._api("getMe")
+        if isinstance(me, dict):
+            self.bot_id = me.get("id")
+            self.username = me.get("username") or ""
+        logger.info(
+            "Ayane 已连接 Telegram（@%s），开始接收消息",
+            self.username or "unknown",
+        )
+        while not self._closed:
+            params = {"timeout": 30, "allowed_updates": ["message"]}
+            if self._offset is not None:
+                params["offset"] = self._offset
+            try:
+                updates = await self._api("getUpdates", **params)
+            except Exception as exc:
+                logger.warning("Telegram 轮询失败，3 秒后重试：%s", exc)
+                await asyncio.sleep(3)
+                continue
+            if not isinstance(updates, list):
+                await asyncio.sleep(1)
+                continue
+            for update in updates:
+                if not isinstance(update, dict):
+                    continue
+                update_id = update.get("update_id")
+                if isinstance(update_id, int):
+                    self._offset = update_id + 1
+                try:
+                    await self._handle_update(update)
+                except Exception as exc:
+                    logger.exception("处理 Telegram 更新失败：%s", exc)
+
+    async def _handle_update(self, update: dict) -> None:
+        message = update.get("message")
+        if isinstance(message, dict):
+            await self._on_message(message)
+
+    async def _on_message(self, message: dict) -> None:
+        sender = message.get("from") or {}
+        if sender.get("is_bot"):
+            return
+        message_id = message.get("message_id")
+        chat = message.get("chat") or {}
+        chat_id = chat.get("id")
+        if message_id is None or chat_id is None:
+            return
+        text = (message.get("text") or "").strip()
+        if not text:
+            return
+
+        chat_type = chat.get("type")
+        conversation_key = f"telegram:{chat_id}"
+        if chat_type == "private":
+            label = "TG私聊"
+            direct = True
+            speaker = None
+            content = clean_message(text, self.settings.max_input_chars)
+        else:
+            replied_sender = (message.get("reply_to_message") or {}).get("from") or {}
+            addressed = (
+                self._mentioned_bot(message, text)
+                or self._is_reply_to_bot(replied_sender)
+                or called_by_name(text)
+            )
+            direct = addressed
+            speaker = telegram_display_name(sender)
+            label = "TG群聊@" if direct else "TG群消息"
+            stripped = self._strip_bot_mention(text)
+            content = clean_message(stripped, self.settings.max_input_chars)
+
+        event = TelegramMessage(self, chat_id, message_id, content)
+        await self.engine.handle(
+            event, conversation_key, label, direct=direct, speaker=speaker
+        )
+
+    def _mentioned_bot(self, message: dict, text: str) -> bool:
+        for entity in message.get("entities") or []:
+            if not isinstance(entity, dict):
+                continue
+            if entity.get("type") == "text_mention":
+                user = entity.get("user") or {}
+                if self.bot_id is not None and user.get("id") == self.bot_id:
+                    return True
+        if self.username:
+            return f"@{self.username.lower()}" in text.lower()
+        return False
+
+    def _is_reply_to_bot(self, sender: dict) -> bool:
+        if not sender:
+            return False
+        if self.bot_id is not None and sender.get("id") == self.bot_id:
+            return True
+        username = (sender.get("username") or "").lower()
+        return bool(self.username and username == self.username.lower())
+
+    def _strip_bot_mention(self, text: str) -> str:
+        cleaned = text
+        if self.username:
+            cleaned = re.sub(
+                rf"@{re.escape(self.username)}\b", "", cleaned, flags=re.IGNORECASE
+            )
+        cleaned = cleaned.strip()
+        return cleaned or text.strip()
+
+    async def close(self) -> None:
+        self._closed = True
+        await self.ai.close()
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
 
 
 def member_label(member_openid: Optional[str]) -> str:
@@ -700,6 +1094,49 @@ def clean_message(content: Optional[str], max_chars: int) -> str:
     return text.strip()[:max_chars].strip()
 
 
+def called_by_name(content: str) -> bool:
+    lowered = (content or "").lower()
+    return "ayane" in lowered or "绫音" in content
+
+
+def telegram_display_name(user: dict) -> str:
+    first = (user.get("first_name") or "").strip()
+    last = (user.get("last_name") or "").strip()
+    name = f"{first} {last}".strip()
+    if name:
+        return name
+    username = (user.get("username") or "").strip()
+    if username:
+        return f"@{username}"
+    user_id = user.get("id")
+    if user_id is not None:
+        return f"tg{str(user_id)[-4:]}"
+    return "TG成员"
+
+
+def _run_telegram(settings: Settings, memory: MemoryStore) -> None:
+    def run_once() -> None:
+        bot = TelegramBot(settings, memory=memory)
+
+        async def runner() -> None:
+            try:
+                await bot.run_forever()
+            finally:
+                await bot.close()
+
+        asyncio.run(runner())
+
+    while True:
+        try:
+            run_once()
+            break
+        except KeyboardInterrupt:
+            break
+        except Exception as exc:
+            logger.exception("Telegram 机器人连接或运行异常，5 秒后重建连接：%s", exc)
+            time.sleep(5)
+
+
 def main() -> None:
     load_dotenv()
     # botpy 导入时会先调用一次 basicConfig（root 默认为 WARNING），这里强制覆盖才能看到 INFO 日志
@@ -713,25 +1150,56 @@ def main() -> None:
     except ValueError as exc:
         raise SystemExit(f"配置错误：{exc}") from exc
 
-    logger.info(
-        "模型=%s 地址=%s thinking=%s 上下文=%s轮 主动发言=%s 冷却=%ss 记忆文件=%s",
-        settings.deepseek_model,
-        settings.deepseek_base_url,
-        settings.deepseek_thinking,
+    memory = MemoryStore(
+        settings.memory_file,
         settings.history_turns,
+        summary_max_chars=settings.summary_max_chars,
+        summary_batch_chars=settings.summary_batch_chars,
+    )
+    has_qq = bool(settings.qq_appid and settings.qq_secret)
+    has_telegram = bool(settings.telegram_token)
+    platforms = []
+    if has_qq:
+        platforms.append("QQ")
+    if has_telegram:
+        platforms.append("Telegram")
+
+    logger.info(
+        "AI 模型=%s 地址=%s thinking=%s 上下文=%s轮 摘要上限=%s字 摘要批量=%s字 "
+        "主动发言=%s 冷却=%ss 记忆文件=%s 平台=%s",
+        settings.api_model,
+        settings.api_base_url,
+        settings.ai_thinking,
+        settings.history_turns,
+        settings.summary_max_chars,
+        settings.summary_batch_chars,
         settings.group_ambient_reply,
         settings.ambient_cooldown,
         settings.memory_file,
+        "+".join(platforms),
     )
-    while True:
-        client = AyaneBot(settings)
+
+    if has_telegram and has_qq:
+        worker = threading.Thread(
+            target=_run_telegram,
+            args=(settings, memory),
+            name="telegram-bot",
+            daemon=True,
+        )
+        worker.start()
+    elif has_telegram:
+        _run_telegram(settings, memory)
+        return
+
+    while has_qq:
+        client = AyaneBot(settings, memory=memory)
         try:
             client.run(appid=settings.qq_appid, secret=settings.qq_secret)
             break
         except KeyboardInterrupt:
             break
         except Exception as exc:
-            logger.exception("机器人连接或运行异常，5 秒后重建连接：%s", exc)
+            logger.exception("QQ 机器人连接或运行异常，5 秒后重建连接：%s", exc)
             time.sleep(5)
 
 

@@ -12,15 +12,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from botpy.connection import ConnectionState
 
 from app import (
+    AIChat,
     AyaneBot,
     Decision,
-    DeepSeekChat,
     GroupMessageEvent,
     MemoryStore,
     Settings,
+    TelegramBot,
+    called_by_name,
     clean_message,
     member_label,
     parse_decision,
+    telegram_display_name,
 )
 
 
@@ -28,7 +31,7 @@ def settings(**overrides):
     values = {
         "qq_appid": "appid",
         "qq_secret": "secret",
-        "deepseek_api_key": "key",
+        "api_key": "key",
         "memory_file": os.path.join(
             tempfile.gettempdir(), f"ayane-test-{uuid.uuid4().hex}.json"
         ),
@@ -39,8 +42,13 @@ def settings(**overrides):
 
 def make_chat(**overrides):
     cfg = settings(**overrides)
-    memory = MemoryStore(cfg.memory_file, cfg.history_turns)
-    return DeepSeekChat(cfg, memory), memory
+    memory = MemoryStore(
+        cfg.memory_file,
+        cfg.history_turns,
+        summary_max_chars=cfg.summary_max_chars,
+        summary_batch_chars=cfg.summary_batch_chars,
+    )
+    return AIChat(cfg, memory), memory
 
 
 class FakeMessage:
@@ -66,13 +74,19 @@ class FakeGroupMessage:
 
 
 class FakeAI:
-    def __init__(self, *decisions):
+    def __init__(self, *decisions, summary="旧对话摘要"):
         self.decisions = list(decisions)
         self.calls = []
+        self.summary = summary
+        self.summary_calls = []
 
     async def respond(self, content, conversation_key, direct=True, must_reply=False):
         self.calls.append((content, conversation_key, direct))
         return self.decisions.pop(0)
+
+    async def summarize(self, old_summary, lines):
+        self.summary_calls.append((old_summary, list(lines)))
+        return self.summary
 
     async def close(self):
         pass
@@ -109,6 +123,9 @@ class FakeSession:
         snapshot["json"] = json.loads(json.dumps(kwargs["json"]))
         self.calls.append((url, snapshot))
         return self.responses.pop(0)
+
+    async def close(self):
+        self.closed = True
 
 
 def ok_response(content='{"send":true,"message":"嗯"}'):
@@ -167,9 +184,9 @@ class CoreTests(unittest.TestCase):
         env = {"QQ_APPID": "id", "QQ_SECRET": "s", "API_KEY": "custom"}
         with patch.dict("os.environ", env, clear=True):
             loaded = Settings.from_env()
-        self.assertEqual(loaded.deepseek_api_key, "custom")
-        self.assertEqual(loaded.deepseek_base_url, "https://api.deepseek.com")
-        self.assertEqual(loaded.deepseek_model, "deepseek-flash")
+        self.assertEqual(loaded.api_key, "custom")
+        self.assertEqual(loaded.api_base_url, "https://api.deepseek.com")
+        self.assertEqual(loaded.api_model, "deepseek-flash")
 
         env.update(
             {
@@ -179,8 +196,8 @@ class CoreTests(unittest.TestCase):
         )
         with patch.dict("os.environ", env, clear=True):
             custom = Settings.from_env()
-        self.assertEqual(custom.deepseek_base_url, "https://example.com/v1")
-        self.assertEqual(custom.deepseek_model, "qwen-plus")
+        self.assertEqual(custom.api_base_url, "https://example.com/v1")
+        self.assertEqual(custom.api_model, "qwen-plus")
 
     def test_clean_message(self):
         self.assertEqual(clean_message(" <@!123>  你好 ", 20), "你好")
@@ -210,6 +227,45 @@ class CoreTests(unittest.TestCase):
         self.assertIn("Ayane：a2", prompt)
         self.assertIn("记1", prompt)
         self.assertIn("JSON", prompt)
+        # 被挤出上下文的旧对话进入待压缩队列
+        self.assertEqual(data["pending"]["c2c:u1"], ["u0", "Ayane：a0"])
+
+    def test_memory_pending_summary_lifecycle(self):
+        path = os.path.join(tempfile.gettempdir(), f"ayane-mem-{uuid.uuid4().hex}.json")
+        memory = MemoryStore(
+            path,
+            history_turns=2,
+            summary_max_chars=120,
+            summary_batch_chars=10,
+        )
+        for index in range(3):
+            memory.append_exchange("chat", f"u{index}", f"a{index}")
+
+        old_summary, pending = memory.prepare_summary("chat")
+        self.assertEqual(old_summary, "")
+        self.assertEqual(pending, ["u0", "Ayane：a0"])
+        self.assertEqual(memory.render("chat").count("更早对话的摘要"), 0)
+
+        memory.apply_summary("chat", "用户和 Ayane 聊了 u0/a0，约好继续画画。")
+        data = memory.read()
+        self.assertEqual(data["pending"], {})
+        self.assertEqual(
+            data["summaries"]["chat"], "用户和 Ayane 聊了 u0/a0，约好继续画画。"
+        )
+        self.assertEqual(memory.prepare_summary("chat"), ("", []))
+
+        reloaded = MemoryStore(
+            path,
+            history_turns=2,
+            summary_max_chars=120,
+            summary_batch_chars=10,
+        )
+        prompt = reloaded.render("chat")
+        self.assertIn("更早对话的摘要", prompt)
+        self.assertIn("继续画画", prompt)
+        # 摘要过长会被限制在 summary_max_chars 内
+        reloaded.apply_summary("chat", "长" * 500)
+        self.assertEqual(len(reloaded.read()["summaries"]["chat"]), 120)
 
     def test_memory_can_disable_context(self):
         path = os.path.join(tempfile.gettempdir(), f"ayane-mem-{uuid.uuid4().hex}.json")
@@ -254,6 +310,43 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(loaded.max_input_chars, 500)
         self.assertEqual(loaded.ambient_cooldown, 15)
         self.assertEqual(loaded.memory_file, "data/memory.json")
+        self.assertEqual(loaded.summary_max_chars, 800)
+        self.assertEqual(loaded.summary_batch_chars, 300)
+
+    def test_telegram_only_settings(self):
+        env = {"TELEGRAM_BOT_TOKEN": "tg-token", "API_KEY": "key"}
+        with patch.dict("os.environ", env, clear=True):
+            loaded = Settings.from_env()
+        self.assertEqual(loaded.telegram_token, "tg-token")
+        self.assertEqual(loaded.telegram_api_base, "https://api.telegram.org")
+        self.assertEqual(loaded.qq_appid, "")
+        self.assertEqual(loaded.qq_secret, "")
+
+        env = {
+            "TELEGRAM_TOKEN": "alias-token",
+            "API_KEY": "key",
+            "TELEGRAM_API_BASE": "https://tg.example.com/bot/",
+        }
+        with patch.dict("os.environ", env, clear=True):
+            alias = Settings.from_env()
+        self.assertEqual(alias.telegram_token, "alias-token")
+        self.assertEqual(alias.telegram_api_base, "https://tg.example.com/bot")
+
+        env = {"QQ_APPID": "only-id", "API_KEY": "key"}
+        with patch.dict("os.environ", env, clear=True):
+            with self.assertRaisesRegex(ValueError, "同时填写"):
+                Settings.from_env()
+
+    def test_called_by_name_and_telegram_display_name(self):
+        self.assertTrue(called_by_name("Ayane 在吗"))
+        self.assertTrue(called_by_name("绫音在吗"))
+        self.assertFalse(called_by_name("今天好热"))
+        self.assertEqual(
+            telegram_display_name({"first_name": "小", "last_name": "明"}), "小 明"
+        )
+        self.assertEqual(telegram_display_name({"username": "ming"}), "@ming")
+        self.assertEqual(telegram_display_name({"id": 1234567}), "tg4567")
+        self.assertEqual(telegram_display_name({}), "TG成员")
 
     def test_group_message_parser_registered(self):
         state = ConnectionState(lambda *args: None, None)
@@ -301,7 +394,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(bot._called_by_name("今天好热"))
         await bot.close()
 
-    async def test_deepseek_single_request(self):
+    async def test_ai_single_request(self):
         session = FakeSession(ok_response('{"send":true,"message":"这是什么颜色？"}'))
         chat, memory = make_chat()
         memory.append_exchange("chat", "之前的话", "之前的话")
@@ -388,6 +481,55 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "HTTP 401"):
             await chat.respond("在吗", "chat")
         self.assertEqual(len(session.calls), 1)
+
+    async def test_ai_summarize_request(self):
+        session = FakeSession(
+            ok_response("用户之前聊过画画，喜欢蓝色。")
+        )
+        chat, _ = make_chat(summary_max_chars=200)
+        chat._session = session
+        summary = await chat.summarize("旧摘要内容", ["小明：我喜欢蓝色", "Ayane：蓝色好看"])
+        self.assertEqual(summary, "用户之前聊过画画，喜欢蓝色。")
+        url, request = session.calls[0]
+        self.assertEqual(url, "https://api.deepseek.com/chat/completions")
+        payload = request["json"]
+        self.assertNotIn("response_format", payload)
+        self.assertEqual(payload["model"], "deepseek-flash")
+        system_prompt = payload["messages"][0]["content"]
+        self.assertIn("记忆", system_prompt)
+        self.assertIn("200", system_prompt)
+        user_content = payload["messages"][1]["content"]
+        self.assertIn("旧摘要内容", user_content)
+        self.assertIn("小明：我喜欢蓝色", user_content)
+
+    async def test_engine_summarizes_overflow_into_memory(self):
+        bot = AyaneBot(
+            settings(
+                history_turns=1,
+                summary_max_chars=100,
+                summary_batch_chars=10,
+            )
+        )
+        fake_ai = FakeAI(
+            Decision(True, "第一句回复"),
+            Decision(True, "第二句回复"),
+            summary="用户和 Ayane 互相打了招呼。",
+        )
+        bot.ai = fake_ai
+        await bot._handle(FakeMessage("1", "你好呀"), "c2c:user", "私聊")
+        await bot._handle(FakeMessage("2", "今天画画了吗"), "c2c:user", "私聊")
+
+        self.assertEqual(len(fake_ai.summary_calls), 1)
+        old_summary, pending = fake_ai.summary_calls[0]
+        self.assertEqual(old_summary, "")
+        self.assertEqual(pending, ["你好呀", "Ayane：第一句回复"])
+        data = bot.memory.read()
+        self.assertEqual(data["summaries"]["c2c:user"], "用户和 Ayane 互相打了招呼。")
+        self.assertEqual(data["pending"], {})
+        prompt = bot.memory.render("c2c:user")
+        self.assertIn("更早对话的摘要", prompt)
+        self.assertIn("互相打了招呼", prompt)
+        await bot.close()
 
     async def test_ambient_prompt_differs(self):
         session = FakeSession(
@@ -492,6 +634,94 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             bot.memory.read()["contexts"]["group:g1"],
             ["成员u1：在吗", "Ayane：在的，怎么啦？"],
         )
+        await bot.close()
+
+    async def test_telegram_private_message_replies_and_records_memory(self):
+        bot = TelegramBot(settings(telegram_token="tg-token"))
+        bot.ai = FakeAI(Decision(True, "在的"))
+        bot._session = FakeSession(FakeResponse({"ok": True, "result": {"message_id": 9}}))
+
+        await bot._on_message(
+            {
+                "message_id": 5,
+                "chat": {"id": 123, "type": "private"},
+                "from": {"id": 77, "is_bot": False, "first_name": "小明"},
+                "text": "在吗",
+            }
+        )
+
+        self.assertEqual(bot.ai.calls, [("在吗", "telegram:123", True)])
+        url, request = bot._session.calls[0]
+        self.assertEqual(url, "https://api.telegram.org/bottg-token/sendMessage")
+        self.assertEqual(
+            request["json"],
+            {
+                "chat_id": 123,
+                "text": "在的",
+                "reply_to_message_id": 5,
+                "allow_sending_without_reply": True,
+            },
+        )
+        self.assertEqual(
+            bot.memory.read()["contexts"]["telegram:123"], ["在吗", "Ayane：在的"]
+        )
+        await bot.close()
+
+    async def test_telegram_group_mention_and_ambient_skip(self):
+        bot = TelegramBot(
+            settings(telegram_token="tg-token", group_ambient_reply=False)
+        )
+        bot.username = "ayane_bot"
+        bot.bot_id = 42
+        bot.ai = FakeAI(Decision(True, "在的，怎么啦？"))
+        bot._session = FakeSession(FakeResponse({"ok": True, "result": {}}))
+
+        await bot._on_message(
+            {
+                "message_id": 1,
+                "chat": {"id": -100, "type": "supergroup"},
+                "from": {"id": 7, "is_bot": False, "first_name": "小明"},
+                "text": "@ayane_bot 在吗",
+                "entities": [{"type": "mention", "offset": 0, "length": 10}],
+            }
+        )
+        await bot._on_message(
+            {
+                "message_id": 2,
+                "chat": {"id": -100, "type": "supergroup"},
+                "from": {"id": 7, "is_bot": False, "first_name": "小明"},
+                "text": "今天好热",
+            }
+        )
+
+        self.assertEqual(bot.ai.calls, [("小明：在吗", "telegram:-100", True)])
+        self.assertEqual(
+            bot.memory.read()["contexts"]["telegram:-100"],
+            ["小明：在吗", "Ayane：在的，怎么啦？"],
+        )
+        await bot.close()
+
+    async def test_telegram_mention_detection(self):
+        bot = TelegramBot(settings(telegram_token="tg-token"))
+        bot.username = "ayane_bot"
+        bot.bot_id = 42
+
+        self.assertTrue(
+            bot._mentioned_bot(
+                {"entities": [{"type": "text_mention", "user": {"id": 42}}]}, "hi"
+            )
+        )
+        self.assertTrue(
+            bot._mentioned_bot({"entities": []}, "hey @AYANE_BOT hello")
+        )
+        self.assertFalse(bot._mentioned_bot({"entities": []}, "hello"))
+        self.assertTrue(bot._is_reply_to_bot({"id": 42, "is_bot": True}))
+        self.assertTrue(
+            bot._is_reply_to_bot({"username": "ayane_bot", "is_bot": True})
+        )
+        self.assertFalse(bot._is_reply_to_bot({"id": 7, "is_bot": False}))
+        self.assertEqual(bot._strip_bot_mention("@ayane_bot"), "@ayane_bot")
+        self.assertEqual(bot._strip_bot_mention("@ayane_bot 你好"), "你好")
         await bot.close()
 
 
