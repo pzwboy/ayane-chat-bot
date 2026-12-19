@@ -1,6 +1,6 @@
 # Ayane Chat Bot
 
-一个 AI 模型驱动的聊天机器人，采用 Ayane（绫音）人设：戴眼镜、好奇心旺盛、话不多的高二女生。
+一个 AI 模型驱动的聊天机器人，默认采用 Ayane（绫音）人设：戴眼镜、好奇心旺盛、话不多的高二女生。
 
 支持 QQ 开放平台与 Telegram Bot，两者可以单独启用，也可以同时运行。收到消息后由 AI 模型自己判断要不要回复，不回复时不产生任何消息。
 
@@ -13,8 +13,9 @@
 - AI 模型驱动，支持任意 OpenAI 兼容的 Chat Completions 平台，留空则使用 DeepSeek 官方
 - 单次请求同时完成「是否回复」判断与「回复内容」生成，token 消耗低
 - 群聊消息自动带上发言人昵称，上下文按会话共享，接近真人群聊的阅读体验
-- 单文件记忆 `data/memory.json`：人设、JSON 格式、各会话近期上下文、压缩摘要和 Ayane 认为重要的事，回复前重新读取
-- 伪无限上下文：超出 `HISTORY_TURNS` 被挤出的旧对话由 Ayane 总结压缩进记忆文件，随着对话不断合并更新
+- 支持自定义人设与 Bot 名称/别名：默认 Ayane，可通过 `PERSONA_FILE` / `PERSONA_PROMPT` 替换，配置缺失时回退为通用 AI 聊天助手
+- 单文件记忆 `data/memory.json`：人设、JSON 格式、各会话近期上下文、压缩摘要和 Bot 认为重要的事，回复前重新读取
+- 伪无限上下文：超出 `HISTORY_TURNS` 被挤出的旧对话由 AI 总结压缩进记忆文件，随着对话不断合并更新
 - 消息去重、主动发言冷却、异常自动重连
 - 非 root 运行、无对外端口、仅需出站连接
 
@@ -66,15 +67,15 @@ docker compose logs -f ayane
 或使用预构建镜像：
 
 ```bash
-curl -LO https://github.com/pzwboy/ayane-chat-bot/releases/download/v1.2.0/ayane-chat-bot-v1.2.0.tar.gz
-docker load -i ayane-chat-bot-v1.2.0.tar.gz
+curl -LO https://github.com/pzwboy/ayane-chat-bot/releases/download/v1.3.0/ayane-chat-bot-v1.3.0.tar.gz
+docker load -i ayane-chat-bot-v1.3.0.tar.gz
 
 docker run -d \
   --name ayane \
   --env-file .env \
   -v ayane-data:/app/data \
   --restart unless-stopped \
-  ayane-chat-bot:v1.2.0
+  ayane-chat-bot:v1.3.0
 ```
 
 `-v ayane-data:/app/data` 用于持久化记忆文件，删除重建容器后上下文、摘要和重要事项不会丢失。
@@ -107,6 +108,10 @@ python app.py
 | `SUMMARY_MAX_CHARS` | 否 | `800` | 单会话合并后的长期摘要最大字符数 |
 | `SUMMARY_BATCH_CHARS` | 否 | `300` | 待压缩旧对话达到多少字符（或约半个上下文窗口）时触发一次 AI 总结 |
 | `MEMORY_FILE` | 否 | `data/memory.json` | 单文件记忆路径 |
+| `PERSONA_FILE` | 否 | - | 自定义人设文件路径；留空使用内置 Ayane 人设，文件为空或不存在时回退为通用助手人设 |
+| `PERSONA_PROMPT` | 否 | - | 直接用环境变量提供人设文本，优先级高于 `PERSONA_FILE` |
+| `BOT_NAME` | 否 | `Ayane` | Bot 名称，用于提醒词/上下文/摘要中的自称 |
+| `BOT_ALIASES` | 否 | `Ayane,绫音` | 群聊点名别名，逗号或空格分隔；未设置时若修改了 `BOT_NAME` 则只认 `BOT_NAME` |
 | `QQ_SANDBOX` | 否 | `false` | 使用 QQ 沙箱环境时设为 `true` |
 
 `QQ_APPID` + `QQ_SECRET` 与 `TELEGRAM_BOT_TOKEN` 至少填写一组；只填一半 QQ 凭据会直接报配置错误。
@@ -131,17 +136,42 @@ QQ 官方平台对群机器人有两条不同的消息通道：
 
 Telegram 适配使用 Bot API 长轮询（`getMe` / `getUpdates` / `sendMessage`），不需要配置 Webhook、域名或入站端口，容器只需能访问 Telegram API。
 
-- 私聊：所有文本消息都直接交给 Ayane
-- 群聊：消息 `@机器人用户名`、回复 Ayane 的消息、或内容包含「Ayane」「绫音」时视为点名，直接回复；其余消息按 `GROUP_AMBIENT_REPLY` / `AMBIENT_COOLDOWN` 规则决定是否主动接话
+- 私聊：所有文本消息都直接交给机器人
+- 群聊：消息 `@机器人用户名`、回复机器人的消息、或内容包含 `BOT_ALIASES` 中的名字（默认「Ayane」「绫音」）时视为点名，直接回复；其余消息按 `GROUP_AMBIENT_REPLY` / `AMBIENT_COOLDOWN` 规则决定是否主动接话
 - 群聊上下文里的发言人使用 Telegram 的 `first_name` + `last_name`（没有时退回 `@username` 或 `tg` 尾号）
 - 机器人自己的消息会被忽略，避免自我循环
 - 会话键为 `telegram:{chat_id}`，QQ 与 Telegram 的上下文独立；`important` 长期记忆共享
 
-Telegram 群默认开启 Privacy Mode，机器人只能收到 @ 它的消息。想让 Ayane 读取群内全部消息、主动判断是否接话：
+Telegram 群默认开启 Privacy Mode，机器人只能收到 @ 它的消息。想让机器人读取群内全部消息、主动判断是否接话：
 
 1. 在 @BotFather 中发送 `/setprivacy`，选择该机器人，设置为 `Disable`
 2. 将机器人移出群再重新拉入（或设为群管理员），让新隐私设置生效
 3. 确认 `/setprivacy` 或 BotFather 中没有限制群消息接收
+
+## 自定义人设与名称
+
+不配置任何项时，默认使用内置的 Ayane 人设。想换成自己的角色：
+
+```bash
+cp persona.example.txt data/persona.txt
+```
+
+编辑 `data/persona.txt`，然后在 `.env` 中填写：
+
+```env
+PERSONA_FILE=data/persona.txt
+BOT_NAME=小助手
+BOT_ALIASES=小助手,小助
+```
+
+规则：
+
+- `PERSONA_FILE` 指向的人设文件会在每次回复前重新读取，修改后无需重启
+- 文件为空或不存在时，回退为通用人设：`你是一个AI聊天助手，目前在聊天软件中与用户进行交流。`
+- `PERSONA_PROMPT` 可直接提供人设文本，优先级高于 `PERSONA_FILE`
+- `BOT_NAME` 用于上下文前缀、摘要提示和「认为重要的事」标题；`BOT_ALIASES` 用于判断群聊里是否在叫机器人
+- JSON 输出协议（`thought` / `send` / `message` / `remember`）由程序固定，修改人设不会影响解析
+- `memory.json` 中的 `persona` 字段会同步为当前生效的人设内容，便于查看
 
 ## 工作方式
 
@@ -209,7 +239,7 @@ QQ 网关 (WebSocket) / Telegram Bot API (长轮询)
 - 当 `pending` 字数达到 `SUMMARY_BATCH_CHARS`（或行数达到约半个上下文窗口）时，调用 AI 把「已有摘要 + 新的旧对话片段」合并成新的 `summaries[会话]`，随后清空 `pending`；摘要长度限制在 `SUMMARY_MAX_CHARS` 内
 - 摘要失败或为空时保留 `pending`，下次继续重试，不会丢失旧对话
 - 每次回复前都会从磁盘重新读取该文件，把人设、重要事项、该会话摘要、本会话近期记录一并放进系统提示，因此可以持续对话而不怕上下文窗口被裁空
-- 人设与格式规则以代码为准，升级后会自动同步；`important`、`summaries`、`pending`、`contexts` 会保留
+- 人设来自 `PERSONA_PROMPT` / `PERSONA_FILE` / 内置默认（Ayane），每次回复前重读；JSON 格式规则仍以代码为准，升级后会自动同步。`important`、`summaries`、`pending`、`contexts` 会保留
 - `important` 最多保留最近 20 条，`remember` 字段和上下文都会自动去重、限长
 - 上下文记录的是纯文本，便于阅读；JSON 格式规则固定在提示末尾，避免模型被历史文本带偏
 
@@ -233,12 +263,13 @@ QQ 网关 (WebSocket) / Telegram Bot API (长轮询)
 ## 项目结构
 
 ```text
-app.py            机器人全部逻辑（配置、QQ/Telegram 接入、模型调用、单文件记忆与摘要）
-tests/test_app.py 单元测试（34 项）
-Dockerfile        镜像构建
-compose.yaml      一键启动（已挂载 ayane-data 卷）
-requirements.txt  Python 依赖
-.env.example      环境变量模板
+app.py              机器人全部逻辑（配置、QQ/Telegram 接入、模型调用、单文件记忆与摘要）
+persona.example.txt 默认 Ayane 人设示例，可复制修改为自定义人设
+tests/test_app.py   单元测试（37 项）
+Dockerfile          镜像构建
+compose.yaml        一键启动（已挂载 ayane-data 卷）
+requirements.txt    Python 依赖
+.env.example        环境变量模板
 ```
 
 ## 本地测试
@@ -267,6 +298,7 @@ docker compose logs -f ayane
 | `已将 N 条旧对话压缩进记忆摘要` | 超出上下文窗口的旧对话已被 AI 总结进 `summaries` |
 | `压缩旧对话失败` | 摘要请求失败，待压缩片段已保留，下次会重试 |
 | `读取记忆文件失败` | 文件损坏或无权限，会沿用内存中的记忆继续运行 |
+| `人设文件为空或不存在...使用回退人设` | `PERSONA_FILE` 不可用，已回退为通用 AI 聊天助手人设 |
 | `模型返回空内容 ... 关闭 JSON 模式重试本次请求` | 本次请求降级为纯文本，下一条仍用 JSON 模式 |
 | `模型返回空内容 ... 关闭 thinking 重试` | thinking 占用了输出额度 |
 | `模型未返回 JSON，按纯文本回复处理` | 模型没守格式，但内容已正常发出 |

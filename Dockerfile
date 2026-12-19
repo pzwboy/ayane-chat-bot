@@ -9,6 +9,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app.py .
+COPY persona.example.txt .
 RUN useradd --system --uid 10001 --home-dir /app appuser \
     && mkdir -p /app/data && chown -R appuser /app/data
 

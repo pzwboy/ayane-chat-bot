@@ -48,6 +48,9 @@ def make_chat(**overrides):
         summary_max_chars=cfg.summary_max_chars,
         summary_batch_chars=cfg.summary_batch_chars,
         summary_enabled=cfg.summary_enabled,
+        persona_file=cfg.persona_file,
+        persona_prompt=cfg.persona_prompt,
+        bot_name=cfg.bot_name,
     )
     return AIChat(cfg, memory), memory
 
@@ -367,12 +370,66 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(called_by_name("Ayane 在吗"))
         self.assertTrue(called_by_name("绫音在吗"))
         self.assertFalse(called_by_name("今天好热"))
+        self.assertTrue(called_by_name("小助在吗", ("小助手", "小助")))
+        self.assertFalse(called_by_name("Ayane 在吗", ("小助手",)))
         self.assertEqual(
             telegram_display_name({"first_name": "小", "last_name": "明"}), "小 明"
         )
         self.assertEqual(telegram_display_name({"username": "ming"}), "@ming")
         self.assertEqual(telegram_display_name({"id": 1234567}), "tg4567")
         self.assertEqual(telegram_display_name({}), "TG成员")
+
+    def test_persona_file_reads_live_and_falls_back(self):
+        mem_path = os.path.join(tempfile.gettempdir(), f"ayane-mem-{uuid.uuid4().hex}.json")
+        persona_path = os.path.join(
+            tempfile.gettempdir(), f"ayane-persona-{uuid.uuid4().hex}.txt"
+        )
+        memory = MemoryStore(mem_path, history_turns=2, persona_file=persona_path)
+        self.assertIn("AI聊天助手", memory.render("chat"))
+
+        Path(persona_path).write_text("你是一个测试人设。", encoding="utf-8")
+        self.assertIn("你是一个测试人设。", memory.render("chat"))
+
+        reloaded = MemoryStore(mem_path, history_turns=2, persona_file=persona_path)
+        self.assertIn("你是一个测试人设。", reloaded.render("chat"))
+
+        Path(persona_path).write_text("  \n", encoding="utf-8")
+        self.assertIn("AI聊天助手", memory.render("chat"))
+
+        overridden = MemoryStore(
+            mem_path,
+            history_turns=2,
+            persona_file=persona_path,
+            persona_prompt="环境变量里的人设",
+        )
+        self.assertIn("环境变量里的人设", overridden.render("chat"))
+
+    def test_persona_and_bot_settings(self):
+        env = {
+            "QQ_APPID": "id",
+            "QQ_SECRET": "s",
+            "API_KEY": "k",
+            "PERSONA_FILE": "data/persona.txt",
+            "PERSONA_PROMPT": "自定义人设",
+            "BOT_NAME": "小助手",
+            "BOT_ALIASES": "小助手，小助",
+        }
+        with patch.dict("os.environ", env, clear=True):
+            loaded = Settings.from_env()
+        self.assertEqual(loaded.persona_file, "data/persona.txt")
+        self.assertEqual(loaded.persona_prompt, "自定义人设")
+        self.assertEqual(loaded.bot_name, "小助手")
+        self.assertEqual(loaded.bot_aliases, ("小助手", "小助"))
+
+        with patch.dict(
+            "os.environ",
+            {"QQ_APPID": "id", "QQ_SECRET": "s", "API_KEY": "k"},
+            clear=True,
+        ):
+            default = Settings.from_env()
+        self.assertEqual(default.persona_file, "")
+        self.assertEqual(default.bot_name, "Ayane")
+        self.assertEqual(default.bot_aliases, ("Ayane", "绫音"))
 
     def test_group_message_parser_registered(self):
         state = ConnectionState(lambda *args: None, None)
@@ -507,6 +564,31 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "HTTP 401"):
             await chat.respond("在吗", "chat")
         self.assertEqual(len(session.calls), 1)
+
+    async def test_custom_bot_name_in_prompt_and_memory(self):
+        session = FakeSession(ok_response('{"send":false,"message":""}'))
+        chat, memory = make_chat(
+            bot_name="小助手",
+            bot_aliases=("小助手", "助手酱"),
+            persona_prompt="你是小助手。",
+        )
+        chat._session = session
+        await chat.respond("随便聊聊", "chat", direct=False)
+        prompt = session.calls[0][1]["json"]["messages"][0]["content"]
+        self.assertIn("你是小助手。", prompt)
+        self.assertIn("小助手／助手酱", prompt)
+        self.assertNotIn("Ayane／绫音", prompt)
+
+        memory.append_exchange("chat", "你好", "在的", "重要信息")
+        self.assertEqual(memory.read()["contexts"]["chat"], ["你好", "小助手：在的"])
+        self.assertIn("【小助手 认为重要的事】", memory.render("chat"))
+
+        bot = AyaneBot(
+            settings(bot_name="小助手", bot_aliases=("小助手", "助手酱"))
+        )
+        self.assertTrue(bot._called_by_name("助手酱在吗"))
+        self.assertFalse(bot._called_by_name("Ayane 在吗"))
+        await bot.close()
 
     async def test_ai_summarize_request(self):
         session = FakeSession(
