@@ -164,6 +164,12 @@ class CoreTests(unittest.TestCase):
             parse_decision('{"send":true,"message":"好","remember":"他叫小明"}'),
             Decision(True, "好", "", "他叫小明"),
         )
+        self.assertEqual(
+            parse_decision(
+                '{"send":true,"message":"好","forget":["旧事","旧事"," "]}'
+            ),
+            Decision(True, "好", "", "", ("旧事",)),
+        )
 
     def test_parse_tolerates_non_strict_output(self):
         self.assertEqual(
@@ -234,6 +240,23 @@ class CoreTests(unittest.TestCase):
         # 被挤出上下文的旧对话进入待压缩队列
         self.assertEqual(data["pending"]["c2c:u1"], ["u0", "Ayane：a0"])
 
+    def test_memory_forget_removes_only_existing_important(self):
+        path = os.path.join(tempfile.gettempdir(), f"ayane-mem-{uuid.uuid4().hex}.json")
+        memory = MemoryStore(path, history_turns=2)
+        memory.append_exchange("chat", "u1", "a1", "对方喜欢蓝色")
+        memory.append_exchange("chat", "u2", "a2", "对方叫小明")
+        memory.append_exchange(
+            "chat",
+            "u3",
+            "a3",
+            "对方现在喜欢绿色",
+            forget=("对方喜欢蓝色", "不存在的条目"),
+        )
+        self.assertEqual(
+            memory.read()["important"],
+            ["对方叫小明", "对方现在喜欢绿色"],
+        )
+
     def test_memory_pending_summary_lifecycle(self):
         path = os.path.join(tempfile.gettempdir(), f"ayane-mem-{uuid.uuid4().hex}.json")
         memory = MemoryStore(
@@ -267,9 +290,13 @@ class CoreTests(unittest.TestCase):
         prompt = reloaded.render("chat")
         self.assertIn("更早对话的摘要", prompt)
         self.assertIn("继续画画", prompt)
-        # 摘要过长会被限制在 summary_max_chars 内
+        # 摘要过长会被限制在 summary_max_chars 内，并尽量在句子边界结束
         reloaded.apply_summary("chat", "长" * 500)
         self.assertEqual(len(reloaded.read()["summaries"]["chat"]), 120)
+        reloaded.apply_summary("chat", "甲" * 100 + "。" + "乙" * 100)
+        self.assertEqual(
+            reloaded.read()["summaries"]["chat"], "甲" * 100 + "。"
+        )
 
     def test_memory_summary_switch_off_drops_pending(self):
         path = os.path.join(tempfile.gettempdir(), f"ayane-mem-{uuid.uuid4().hex}.json")
@@ -610,6 +637,19 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("旧摘要内容", user_content)
         self.assertIn("小明：我喜欢蓝色", user_content)
 
+    async def test_ai_summarize_recompresses_when_too_long(self):
+        session = FakeSession(
+            ok_response("长" * 100 + "。"),
+            ok_response("简短摘要。"),
+        )
+        chat, _ = make_chat(summary_max_chars=20)
+        chat._session = session
+        summary = await chat.summarize("旧摘要", ["新对话"])
+        self.assertEqual(summary, "简短摘要。")
+        self.assertEqual(len(session.calls), 2)
+        second_prompt = session.calls[1][1]["json"]["messages"][0]["content"]
+        self.assertIn("压缩到20字以内", second_prompt)
+
     async def test_engine_summarizes_overflow_into_memory(self):
         bot = AyaneBot(
             settings(
@@ -705,6 +745,24 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         await bot._handle(message, "c2c:user", "私聊")
 
         self.assertEqual(bot.memory.read()["important"], ["对方叫小明，喜欢蓝色"])
+        await bot.close()
+
+    async def test_bot_records_forget_from_model(self):
+        bot = AyaneBot(settings())
+        bot.memory.append_exchange("chat", "旧消息", "旧回复", "对方喜欢蓝色")
+        bot.ai = FakeAI(
+            Decision(
+                True,
+                "记住了，绿色也很好看。",
+                "",
+                "对方现在喜欢绿色",
+                ("对方喜欢蓝色",),
+            )
+        )
+
+        await bot._handle(FakeMessage("1", "我现在喜欢绿色"), "chat", "私聊")
+
+        self.assertEqual(bot.memory.read()["important"], ["对方现在喜欢绿色"])
         await bot.close()
 
     async def test_direct_message_retries_when_model_refuses(self):

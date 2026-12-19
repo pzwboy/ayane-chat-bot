@@ -27,12 +27,13 @@ PERSONA_PROMPT = """你的网名是Ayane（绫音），一个戴眼镜的好奇�
 
 OUTPUT_RULES = """
 按「先思考、再回答」的顺序输出一个 JSON 对象，不要 Markdown：
-{"thought": "一句话说明你怎么判断的", "send": true, "message": "要发送的话", "remember": ""}
+{"thought": "一句话说明你怎么判断的", "send": true, "message": "要发送的话", "remember": "", "forget": []}
 或：
-{"thought": "一句话说明为什么不回", "send": false, "message": "", "remember": ""}
+{"thought": "一句话说明为什么不回", "send": false, "message": "", "remember": "", "forget": []}
 thought 必须最先给出，用一句简短中文说明你的判断，不超过40字。
 send=true 时 message 必须是非空中文回复，通常不超过80个字；send=false 时 message 必须为空。
 remember 可选：如果对方透露了值得长期记住的信息（名字、喜好、约定等），用一句不超过40字的话记录；否则留空字符串。
+forget 可选：如果记忆里「认为重要的事」已有条目过时、矛盾或不再需要保留，把要删除条目的完整原文放进数组；每次最多3条，只能填写已有条目的原文，没有就填 []。不要删除仍然有效的名字、喜好或约定。
 对方明确@你或私聊你，属于直接找你说话：除广告、刷屏、纯链接外必须回复，不要因为胆怯而沉默。
 只有确实无法回应（如对方只发了一个无法理解的表情或乱码）时才返回 send=false。
 群聊里消息可能以「成员xxxx：」或「昵称：」开头标明发言人，那只是标识，不是你要复述的内容。
@@ -199,6 +200,35 @@ class Decision:
     message: str
     thought: str = ""
     remember: str = ""
+    forget: tuple[str, ...] = ()
+
+
+def _parse_forget(value) -> tuple[str, ...]:
+    if isinstance(value, list):
+        items = [
+            item.strip()[:120]
+            for item in value
+            if isinstance(item, str) and item.strip()
+        ]
+    elif isinstance(value, str) and value.strip():
+        items = [value.strip()[:120]]
+    else:
+        items = []
+    return tuple(dict.fromkeys(items))[:3]
+
+
+def trim_summary(text: str, limit: int) -> str:
+    """按上限裁剪摘要，优先在句子边界结束，避免从句子中间硬切。"""
+    text = (text or "").strip()
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    cut = max(head.rfind(mark) for mark in ("。", "！", "？", "；", "\n", ".", "!", "?", ";"))
+    if cut >= max(0, limit // 2):
+        return head[: cut + 1].strip()
+    return head.rstrip()
 
 
 def parse_decision(content: str, always_reply: bool = False) -> Decision:
@@ -225,6 +255,8 @@ def parse_decision(content: str, always_reply: bool = False) -> Decision:
     remember = data.get("remember")
     remember = remember.strip() if isinstance(remember, str) else ""
 
+    forget = _parse_forget(data.get("forget"))
+
     message = data.get("message", "")
     if not isinstance(message, str):
         raise ValueError("AI 模型未返回有效的 message 字符串")
@@ -233,12 +265,18 @@ def parse_decision(content: str, always_reply: bool = False) -> Decision:
     if always_reply:
         if not message:
             raise ValueError("AI 模型返回了空回复")
-        return Decision(send=True, message=message, thought=thought, remember=remember)
+        return Decision(
+            send=True, message=message, thought=thought, remember=remember, forget=forget
+        )
     if data["send"] and not message:
         raise ValueError("AI 模型选择回复但内容为空")
     if not data["send"]:
-        return Decision(send=False, message="", thought=thought, remember=remember)
-    return Decision(send=True, message=message, thought=thought, remember=remember)
+        return Decision(
+            send=False, message="", thought=thought, remember=remember, forget=forget
+        )
+    return Decision(
+        send=True, message=message, thought=thought, remember=remember, forget=forget
+    )
 
 
 def _load_json_object(text: str) -> Optional[dict]:
@@ -472,6 +510,7 @@ class MemoryStore:
         user_line: str,
         assistant_line: Optional[str] = None,
         remember: str = "",
+        forget: tuple[str, ...] = (),
     ) -> None:
         with self._lock:
             self.read()
@@ -495,6 +534,18 @@ class MemoryStore:
                     del self._data["contexts"][oldest]
                     self._data["summaries"].pop(oldest, None)
                     self._data["pending"].pop(oldest, None)
+            if forget:
+                to_remove = {item.strip() for item in forget if item and item.strip()}
+                removed = [
+                    item for item in self._data["important"] if item in to_remove
+                ]
+                if removed:
+                    self._data["important"] = [
+                        item
+                        for item in self._data["important"]
+                        if item not in to_remove
+                    ]
+                    logger.info("已遗忘重要事项：%s", "；".join(removed))
             remember = remember.strip()[:120]
             if remember and remember not in self._data["important"]:
                 self._data["important"].append(remember)
@@ -519,7 +570,7 @@ class MemoryStore:
     def apply_summary(self, conversation_key: str, summary: str) -> None:
         with self._lock:
             self.read()
-            text = (summary or "").strip()[: self.summary_max_chars]
+            text = trim_summary(summary, self.summary_max_chars)
             if text:
                 self._data["summaries"].pop(conversation_key, None)
                 self._data["summaries"][conversation_key] = text
@@ -598,17 +649,33 @@ class AIChat:
             return parse_decision(text, always_reply=always_reply)
 
     async def summarize(self, old_summary: str, lines: list[str]) -> str:
+        limit = self.settings.summary_max_chars
         system_prompt = (
             f"你正在为 {self.settings.bot_name} 整理聊天记忆。"
             "请把【已有摘要】和【新的对话片段】"
-            f"合并成一段简明摘要，保留人物、关系、约定、喜好、重要事件和未完成的话题，"
-            f"去掉寒暄与重复内容，不超过{self.settings.summary_max_chars}字。"
+            "合并成一段简明摘要，保留人物、关系、约定、喜好、重要事件和未完成的话题，"
+            "可以遗忘过时的安排、一次性闲聊、寒暄和重复内容，只保留长期有用的信息。"
+            f"摘要必须严格不超过{limit}字，宁可简短也不要超长，不要截断句子。"
             "使用第三人称客观记录，只输出摘要正文，不要 JSON、标题或解释。"
         )
         user_content = (
             f"【已有摘要】\n{old_summary or '（暂无）'}\n\n"
             "【新的对话片段】\n" + "\n".join(lines)
         )
+        text = await self._summary_request(system_prompt, user_content)
+        if len(text) > limit:
+            logger.warning("摘要超过上限（%d/%d 字），再次压缩", len(text), limit)
+            compress_prompt = (
+                f"请把下面的聊天摘要压缩到{limit}字以内。"
+                "保留人物、关系、约定、喜好和重要事件，删除过时、一次性或重复的内容；"
+                "不要截断句子，只输出摘要正文。"
+            )
+            text = await self._summary_request(
+                compress_prompt, f"【待压缩摘要】\n{text}"
+            )
+        return trim_summary(text, limit)
+
+    async def _summary_request(self, system_prompt: str, user_content: str) -> str:
         payload = {
             "model": self.settings.api_model,
             "messages": [
@@ -765,7 +832,11 @@ class ChatEngine:
 
             if not decision.send:
                 self.memory.append_exchange(
-                    conversation_key, utterance, None, decision.remember
+                    conversation_key,
+                    utterance,
+                    None,
+                    decision.remember,
+                    decision.forget,
                 )
                 logger.info("AI 选择不回复，类型=%s，会话=%s", label, conversation_key)
                 await self._maybe_summarize(conversation_key)
@@ -773,7 +844,11 @@ class ChatEngine:
 
             await message.reply(content=decision.message)
             self.memory.append_exchange(
-                conversation_key, utterance, decision.message, decision.remember
+                conversation_key,
+                utterance,
+                decision.message,
+                decision.remember,
+                decision.forget,
             )
             logger.info("已回复，类型=%s，会话=%s，内容=%s", label, conversation_key, decision.message)
             await self._maybe_summarize(conversation_key)

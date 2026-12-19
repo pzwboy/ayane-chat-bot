@@ -16,6 +16,7 @@
 - 支持自定义人设与 Bot 名称/别名：默认 Ayane，可通过 `PERSONA_FILE` / `PERSONA_PROMPT` 替换，配置缺失时回退为通用 AI 聊天助手
 - 单文件记忆 `data/memory.json`：人设、JSON 格式、各会话近期上下文、压缩摘要和 Bot 认为重要的事，回复前重新读取
 - 伪无限上下文：超出 `HISTORY_TURNS` 被挤出的旧对话由 AI 总结压缩进记忆文件，随着对话不断合并更新
+- AI 可自行忘却：通过 `forget` 字段删除过时/矛盾的重要事项；摘要超长时会二次压缩并在句子边界收尾
 - 消息去重、主动发言冷却、异常自动重连
 - 非 root 运行、无对外端口、仅需出站连接
 
@@ -75,14 +76,14 @@ docker compose logs -f ayane
 直接使用 Docker（GHCR 镜像支持 `linux/amd64` 与 `linux/arm64`）：
 
 ```bash
-docker pull ghcr.io/pzwboy/ayane-chat-bot:v1.3.0
+docker pull ghcr.io/pzwboy/ayane-chat-bot:v1.3.1
 
 docker run -d \
   --name ayane \
   --env-file .env \
   -v ayane-data:/app/data \
   --restart unless-stopped \
-  ghcr.io/pzwboy/ayane-chat-bot:v1.3.0
+  ghcr.io/pzwboy/ayane-chat-bot:v1.3.1
 ```
 
 镜像同时提供 `latest` 标签；生产环境建议固定版本号。
@@ -90,15 +91,15 @@ docker run -d \
 无法访问 GHCR 或需要离线安装时，可下载 Release 里的离线镜像包：
 
 ```bash
-curl -LO https://github.com/pzwboy/ayane-chat-bot/releases/download/v1.3.0/ayane-chat-bot-v1.3.0.tar.gz
-docker load -i ayane-chat-bot-v1.3.0.tar.gz
+curl -LO https://github.com/pzwboy/ayane-chat-bot/releases/download/v1.3.1/ayane-chat-bot-v1.3.1.tar.gz
+docker load -i ayane-chat-bot-v1.3.1.tar.gz
 
 docker run -d \
   --name ayane \
   --env-file .env \
   -v ayane-data:/app/data \
   --restart unless-stopped \
-  ayane-chat-bot:v1.3.0
+  ayane-chat-bot:v1.3.1
 ```
 
 `-v ayane-data:/app/data` 用于持久化记忆文件，删除重建容器后上下文、摘要和重要事项不会丢失。
@@ -193,7 +194,7 @@ BOT_ALIASES=小助手,小助
 - 文件为空或不存在时，回退为通用人设：`你是一个AI聊天助手，目前在聊天软件中与用户进行交流。`
 - `PERSONA_PROMPT` 可直接提供人设文本，优先级高于 `PERSONA_FILE`
 - `BOT_NAME` 用于上下文前缀、摘要提示和「认为重要的事」标题；`BOT_ALIASES` 用于判断群聊里是否在叫机器人
-- JSON 输出协议（`thought` / `send` / `message` / `remember`）由程序固定，修改人设不会影响解析
+- JSON 输出协议（`thought` / `send` / `message` / `remember` / `forget`）由程序固定，修改人设不会影响解析
 - `memory.json` 中的 `persona` 字段会同步为当前生效的人设内容，便于查看
 
 ## 工作方式
@@ -211,7 +212,7 @@ QQ 网关 (WebSocket) / Telegram Bot API (长轮询)
                           AI 模型单次请求 ──► 回复 / 沉默
                                         │
                                         ▼
-               写回记忆文件（追加本轮、记录 remember）
+               写回记忆文件（追加本轮、记录 remember / forget）
                                         │
                                         ▼
           被挤出的旧对话进入待压缩队列 ──► 达到阈值时 AI 总结并合并进 summaries
@@ -220,16 +221,19 @@ QQ 网关 (WebSocket) / Telegram Bot API (长轮询)
 模型返回约定为（`thought` 在 `send` 之前，先思考再决定）：
 
 ```json
-{"thought": "该不该回、为什么", "send": true, "message": "要发送的话", "remember": ""}
+{"thought": "该不该回、为什么", "send": true, "message": "要发送的话", "remember": "", "forget": []}
 ```
 
 `remember` 是可选的长期记忆：当对方透露名字、喜好、约定等信息时，Ayane 可以用一句短话记下，程序会追加到记忆文件的 `important` 列表。
+
+`forget` 是可选的遗忘列表：只能填写当前 `important` 中已经存在、且过时/矛盾/不再需要保留的完整原文，每次最多 3 条；程序只会删除完全匹配的已有条目，不会误删其他记忆。
 
 思考与记忆都会写进日志：
 
 ```
 思考：对方在直接问我，应该回答
 记住：对方叫小明，喜欢蓝色
+已遗忘重要事项：对方喜欢蓝色
 已回复，类型=群聊@，会话=group:xxx，内容=...
 ```
 
@@ -259,11 +263,12 @@ QQ 网关 (WebSocket) / Telegram Bot API (长轮询)
 - 每个会话在 `contexts` 中最多保留 `HISTORY_TURNS` 轮（默认 8 轮，即 16 行）
 - `SUMMARY_ENABLED=false` 时关闭摘要压缩：超出窗口的旧行直接丢弃，不写入 `pending`
 - 开启时，超出窗口被删除的旧行不会直接丢掉，而是进入 `pending` 待压缩队列
-- 当 `pending` 字数达到 `SUMMARY_BATCH_CHARS`（或行数达到约半个上下文窗口）时，调用 AI 把「已有摘要 + 新的旧对话片段」合并成新的 `summaries[会话]`，随后清空 `pending`；摘要长度限制在 `SUMMARY_MAX_CHARS` 内
+- 当 `pending` 字数达到 `SUMMARY_BATCH_CHARS`（或行数达到约半个上下文窗口）时，调用 AI 把「已有摘要 + 新的旧对话片段」合并成新的 `summaries[会话]`，随后清空 `pending`；总结时可遗忘过时、一次性或重复内容
+- 摘要长度限制在 `SUMMARY_MAX_CHARS` 内；若模型仍超过上限，会再压缩一次，最后兜底也在句子边界结束，避免从句子中间硬截断
 - 摘要失败或为空时保留 `pending`，下次继续重试，不会丢失旧对话
 - 每次回复前都会从磁盘重新读取该文件，把人设、重要事项、该会话摘要、本会话近期记录一并放进系统提示，因此可以持续对话而不怕上下文窗口被裁空
 - 人设来自 `PERSONA_PROMPT` / `PERSONA_FILE` / 内置默认（Ayane），每次回复前重读；JSON 格式规则仍以代码为准，升级后会自动同步。`important`、`summaries`、`pending`、`contexts` 会保留
-- `important` 最多保留最近 20 条，`remember` 字段和上下文都会自动去重、限长
+- `important` 最多保留 20 条，可通过 `forget` 字段让 AI 主动遗忘过时/矛盾内容，`remember` 和上下文都会自动去重、限长
 - 上下文记录的是纯文本，便于阅读；JSON 格式规则固定在提示末尾，避免模型被历史文本带偏
 
 调用层具备以下容错：
@@ -288,7 +293,7 @@ QQ 网关 (WebSocket) / Telegram Bot API (长轮询)
 ```text
 app.py              机器人全部逻辑（配置、QQ/Telegram 接入、模型调用、单文件记忆与摘要）
 persona.example.txt 默认 Ayane 人设示例，可复制修改为自定义人设
-tests/test_app.py   单元测试（37 项）
+tests/test_app.py   单元测试（40 项）
 Dockerfile          镜像构建
 compose.yaml        一键启动（已挂载 ayane-data 卷）
 requirements.txt    Python 依赖
