@@ -94,15 +94,16 @@ python app.py
 | `QQ_SECRET` | 二选一 | - | QQ 机器人 AppSecret |
 | `TELEGRAM_BOT_TOKEN` | 二选一 | - | Telegram Bot Token，也兼容 `TELEGRAM_TOKEN` |
 | `TELEGRAM_API_BASE` | 否 | `https://api.telegram.org` | Telegram Bot API 地址，自建 API 服务器时可修改 |
-| `API_KEY` | 是 | - | AI 平台 API Key，兼容旧变量 `DEEPSEEK_API_KEY`（`API_KEY` 优先） |
-| `API_BASE_URL` | 否 | `https://api.deepseek.com` | OpenAI 兼容平台地址，自动拼接 `/chat/completions`，兼容 `DEEPSEEK_BASE_URL` |
-| `API_MODEL` | 否 | `deepseek-flash` | 模型名称，兼容 `DEEPSEEK_MODEL` |
-| `AI_THINKING` | 否 | `disabled` | 模型原生 thinking 开关，兼容 `DEEPSEEK_THINKING`；`enabled` 时思考 token 会与正文共用额度，容易导致空回复 |
+| `API_KEY` | 是 | - | AI 平台 API Key |
+| `API_BASE_URL` | 否 | `https://api.deepseek.com` | OpenAI 兼容平台地址，自动拼接 `/chat/completions` |
+| `API_MODEL` | 否 | `deepseek-flash` | 模型名称 |
+| `AI_THINKING` | 否 | `disabled` | 模型原生 thinking 开关；`enabled` 时思考 token 会与正文共用额度，容易导致空回复 |
 | `AI_DECIDE_REPLY` | 否 | `true` | 是否让模型决定回不回；`false` 则必回 |
 | `GROUP_AMBIENT_REPLY` | 否 | `true` | 群内未点名时是否交给模型判断并主动接话；`false` 则跳过不花 token |
 | `AMBIENT_COOLDOWN` | 否 | `15` | 同一群两次主动判断的最小间隔（秒），防止刷屏和持续消耗额度 |
 | `HISTORY_TURNS` | 否 | `8` | 每个会话保留的近期对话轮数（一轮 = 用户 + Ayane 两条），`0` 表示关闭近期上下文 |
 | `MAX_INPUT_CHARS` | 否 | `500` | 单条用户消息进入模型的最大字符数 |
+| `SUMMARY_ENABLED` | 否 | `true` | 是否开启 AI 摘要压缩；`false` 时溢出对话直接丢弃，不调用总结 |
 | `SUMMARY_MAX_CHARS` | 否 | `800` | 单会话合并后的长期摘要最大字符数 |
 | `SUMMARY_BATCH_CHARS` | 否 | `300` | 待压缩旧对话达到多少字符（或约半个上下文窗口）时触发一次 AI 总结 |
 | `MEMORY_FILE` | 否 | `data/memory.json` | 单文件记忆路径 |
@@ -203,7 +204,8 @@ QQ 网关 (WebSocket) / Telegram Bot API (长轮询)
 ```
 
 - 每个会话在 `contexts` 中最多保留 `HISTORY_TURNS` 轮（默认 8 轮，即 16 行）
-- 超出窗口被删除的旧行不会直接丢掉，而是进入 `pending` 待压缩队列
+- `SUMMARY_ENABLED=false` 时关闭摘要压缩：超出窗口的旧行直接丢弃，不写入 `pending`
+- 开启时，超出窗口被删除的旧行不会直接丢掉，而是进入 `pending` 待压缩队列
 - 当 `pending` 字数达到 `SUMMARY_BATCH_CHARS`（或行数达到约半个上下文窗口）时，调用 AI 把「已有摘要 + 新的旧对话片段」合并成新的 `summaries[会话]`，随后清空 `pending`；摘要长度限制在 `SUMMARY_MAX_CHARS` 内
 - 摘要失败或为空时保留 `pending`，下次继续重试，不会丢失旧对话
 - 每次回复前都会从磁盘重新读取该文件，把人设、重要事项、该会话摘要、本会话近期记录一并放进系统提示，因此可以持续对话而不怕上下文窗口被裁空
@@ -232,7 +234,7 @@ QQ 网关 (WebSocket) / Telegram Bot API (长轮询)
 
 ```text
 app.py            机器人全部逻辑（配置、QQ/Telegram 接入、模型调用、单文件记忆与摘要）
-tests/test_app.py 单元测试（32 项）
+tests/test_app.py 单元测试（34 项）
 Dockerfile        镜像构建
 compose.yaml      一键启动（已挂载 ayane-data 卷）
 requirements.txt  Python 依赖

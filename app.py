@@ -61,6 +61,7 @@ class Settings:
     memory_file: str = "data/memory.json"
     summary_max_chars: int = 800
     summary_batch_chars: int = 300
+    summary_enabled: bool = True
     qq_sandbox: bool = False
 
     @classmethod
@@ -81,18 +82,18 @@ class Settings:
             raise ValueError(
                 "缺少平台凭据：需要 QQ_APPID + QQ_SECRET，或 TELEGRAM_BOT_TOKEN"
             )
-        api_key = first("API_KEY", "DEEPSEEK_API_KEY")
+        api_key = first("API_KEY")
         if not api_key:
-            raise ValueError("缺少环境变量 API_KEY 或 DEEPSEEK_API_KEY")
+            raise ValueError("缺少环境变量 API_KEY")
 
         return cls(
             qq_appid=qq_appid,
             qq_secret=qq_secret,
             api_key=api_key,
             api_base_url=first(
-                "API_BASE_URL", "DEEPSEEK_BASE_URL", default="https://api.deepseek.com"
+                "API_BASE_URL", default="https://api.deepseek.com"
             ).rstrip("/"),
-            api_model=first("API_MODEL", "DEEPSEEK_MODEL", default="deepseek-flash"),
+            api_model=first("API_MODEL", default="deepseek-flash"),
             ai_thinking=_thinking_mode(),
             telegram_token=telegram_token,
             telegram_api_base=first(
@@ -106,16 +107,15 @@ class Settings:
             memory_file=first("MEMORY_FILE", default="data/memory.json"),
             summary_max_chars=env_int("SUMMARY_MAX_CHARS", 800, minimum=100, maximum=4000),
             summary_batch_chars=env_int("SUMMARY_BATCH_CHARS", 300, minimum=50, maximum=4000),
+            summary_enabled=env_bool("SUMMARY_ENABLED", True),
             qq_sandbox=env_bool("QQ_SANDBOX", False),
         )
 
 
 def _thinking_mode() -> str:
-    value = (
-        os.getenv("AI_THINKING") or os.getenv("DEEPSEEK_THINKING") or "disabled"
-    ).strip().lower()
+    value = (os.getenv("AI_THINKING") or "disabled").strip().lower()
     if value not in {"enabled", "disabled"}:
-        raise ValueError("AI_THINKING（或 DEEPSEEK_THINKING）必须是 enabled 或 disabled")
+        raise ValueError("AI_THINKING 必须是 enabled 或 disabled")
     return value
 
 
@@ -277,6 +277,7 @@ class MemoryStore:
         max_important: int = 20,
         summary_max_chars: int = 800,
         summary_batch_chars: int = 300,
+        summary_enabled: bool = True,
     ) -> None:
         self.path = Path(path)
         self.max_context_lines = max(0, history_turns * 2)
@@ -284,6 +285,7 @@ class MemoryStore:
         self.max_important = max_important
         self.summary_max_chars = summary_max_chars
         self.summary_batch_chars = summary_batch_chars
+        self.summary_enabled = summary_enabled
         self._lock = threading.RLock()
         self._data = self._default()
         self.read()
@@ -331,7 +333,7 @@ class MemoryStore:
                     if isinstance(key, str) and isinstance(value, str) and value.strip():
                         summaries[key] = value.strip()[: self.summary_max_chars]
             raw_pending = data.get("pending")
-            if isinstance(raw_pending, dict):
+            if self.summary_enabled and isinstance(raw_pending, dict):
                 for key, lines in raw_pending.items():
                     if not isinstance(key, str) or not isinstance(lines, list):
                         continue
@@ -418,10 +420,11 @@ class MemoryStore:
                 if len(lines) > self.max_context_lines:
                     dropped = lines[: -self.max_context_lines]
                     lines = lines[-self.max_context_lines :]
-                    pending = list(self._data["pending"].get(conversation_key, []))
-                    pending.extend(dropped)
-                    self._data["pending"].pop(conversation_key, None)
-                    self._data["pending"][conversation_key] = pending[-200:]
+                    if self.summary_enabled:
+                        pending = list(self._data["pending"].get(conversation_key, []))
+                        pending.extend(dropped)
+                        self._data["pending"].pop(conversation_key, None)
+                        self._data["pending"][conversation_key] = pending[-200:]
                 self._data["contexts"].pop(conversation_key, None)
                 self._data["contexts"][conversation_key] = lines
                 while len(self._data["contexts"]) > self.max_conversations:
@@ -438,6 +441,8 @@ class MemoryStore:
     def prepare_summary(self, conversation_key: str) -> tuple[str, list[str]]:
         """返回待压缩的旧摘要与溢出对话；未到批量阈值时返回空列表。"""
         with self._lock:
+            if not self.summary_enabled:
+                return "", []
             data = self.read()
             pending = list(data["pending"].get(conversation_key, []))
             if not pending:
@@ -714,6 +719,8 @@ class ChatEngine:
 
     async def _maybe_summarize(self, conversation_key: str) -> None:
         """把被挤出上下文的旧对话交给 AI 合并进单文件记忆里的摘要。"""
+        if not self.settings.summary_enabled:
+            return
         old_summary, pending = self.memory.prepare_summary(conversation_key)
         if not pending:
             return
@@ -787,6 +794,7 @@ class AyaneBot(botpy.Client):
             settings.history_turns,
             summary_max_chars=settings.summary_max_chars,
             summary_batch_chars=settings.summary_batch_chars,
+            summary_enabled=settings.summary_enabled,
         )
         self.engine = ChatEngine(
             settings, shared_memory, ai or AIChat(settings, shared_memory)
@@ -897,6 +905,7 @@ class TelegramBot:
             settings.history_turns,
             summary_max_chars=settings.summary_max_chars,
             summary_batch_chars=settings.summary_batch_chars,
+            summary_enabled=settings.summary_enabled,
         )
         self.engine = ChatEngine(
             settings, self.memory, ai or AIChat(settings, self.memory)
@@ -1155,6 +1164,7 @@ def main() -> None:
         settings.history_turns,
         summary_max_chars=settings.summary_max_chars,
         summary_batch_chars=settings.summary_batch_chars,
+        summary_enabled=settings.summary_enabled,
     )
     has_qq = bool(settings.qq_appid and settings.qq_secret)
     has_telegram = bool(settings.telegram_token)
@@ -1165,12 +1175,13 @@ def main() -> None:
         platforms.append("Telegram")
 
     logger.info(
-        "AI 模型=%s 地址=%s thinking=%s 上下文=%s轮 摘要上限=%s字 摘要批量=%s字 "
+        "AI 模型=%s 地址=%s thinking=%s 上下文=%s轮 摘要=%s 摘要上限=%s字 摘要批量=%s字 "
         "主动发言=%s 冷却=%ss 记忆文件=%s 平台=%s",
         settings.api_model,
         settings.api_base_url,
         settings.ai_thinking,
         settings.history_turns,
+        settings.summary_enabled,
         settings.summary_max_chars,
         settings.summary_batch_chars,
         settings.group_ambient_reply,

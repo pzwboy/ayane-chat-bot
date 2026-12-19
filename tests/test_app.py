@@ -47,6 +47,7 @@ def make_chat(**overrides):
         cfg.history_turns,
         summary_max_chars=cfg.summary_max_chars,
         summary_batch_chars=cfg.summary_batch_chars,
+        summary_enabled=cfg.summary_enabled,
     )
     return AIChat(cfg, memory), memory
 
@@ -267,6 +268,25 @@ class CoreTests(unittest.TestCase):
         reloaded.apply_summary("chat", "长" * 500)
         self.assertEqual(len(reloaded.read()["summaries"]["chat"]), 120)
 
+    def test_memory_summary_switch_off_drops_pending(self):
+        path = os.path.join(tempfile.gettempdir(), f"ayane-mem-{uuid.uuid4().hex}.json")
+        memory = MemoryStore(path, history_turns=1, summary_batch_chars=10)
+        for index in range(3):
+            memory.append_exchange("chat", f"u{index}", f"a{index}")
+        self.assertTrue(memory.read()["pending"]["chat"])
+
+        disabled = MemoryStore(
+            path,
+            history_turns=1,
+            summary_batch_chars=10,
+            summary_enabled=False,
+        )
+        data = disabled.read()
+        self.assertEqual(data["pending"], {})
+        self.assertEqual(disabled.prepare_summary("chat"), ("", []))
+        disabled.append_exchange("chat", "u3", "a3")
+        self.assertEqual(disabled.read()["pending"], {})
+
     def test_memory_can_disable_context(self):
         path = os.path.join(tempfile.gettempdir(), f"ayane-mem-{uuid.uuid4().hex}.json")
         memory = MemoryStore(path, history_turns=0)
@@ -290,7 +310,7 @@ class CoreTests(unittest.TestCase):
         env = {
             "QQ_APPID": "id",
             "QQ_SECRET": "secret",
-            "DEEPSEEK_API_KEY": "key",
+            "API_KEY": "key",
             "HISTORY_TURNS": "0",
             "AI_DECIDE_REPLY": "false",
             "GROUP_AMBIENT_REPLY": "true",
@@ -302,7 +322,7 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(loaded.group_ambient_reply)
 
     def test_token_saving_defaults(self):
-        env = {"QQ_APPID": "id", "QQ_SECRET": "s", "DEEPSEEK_API_KEY": "k"}
+        env = {"QQ_APPID": "id", "QQ_SECRET": "s", "API_KEY": "k"}
         with patch.dict("os.environ", env, clear=True):
             loaded = Settings.from_env()
         self.assertTrue(loaded.group_ambient_reply)
@@ -312,6 +332,12 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(loaded.memory_file, "data/memory.json")
         self.assertEqual(loaded.summary_max_chars, 800)
         self.assertEqual(loaded.summary_batch_chars, 300)
+        self.assertTrue(loaded.summary_enabled)
+
+        legacy = {"QQ_APPID": "id", "QQ_SECRET": "s", "DEEPSEEK_API_KEY": "k"}
+        with patch.dict("os.environ", legacy, clear=True):
+            with self.assertRaisesRegex(ValueError, "API_KEY"):
+                Settings.from_env()
 
     def test_telegram_only_settings(self):
         env = {"TELEGRAM_BOT_TOKEN": "tg-token", "API_KEY": "key"}
@@ -529,6 +555,30 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         prompt = bot.memory.render("c2c:user")
         self.assertIn("更早对话的摘要", prompt)
         self.assertIn("互相打了招呼", prompt)
+        await bot.close()
+
+    async def test_summary_switch_off_skips_compression(self):
+        bot = AyaneBot(
+            settings(
+                history_turns=1,
+                summary_max_chars=100,
+                summary_batch_chars=10,
+                summary_enabled=False,
+            )
+        )
+        fake_ai = FakeAI(Decision(True, "第一句"), Decision(True, "第二句"))
+        bot.ai = fake_ai
+
+        await bot._handle(FakeMessage("1", "你好呀"), "c2c:user", "私聊")
+        await bot._handle(FakeMessage("2", "今天画画了吗"), "c2c:user", "私聊")
+
+        self.assertEqual(fake_ai.summary_calls, [])
+        data = bot.memory.read()
+        self.assertEqual(data["pending"], {})
+        self.assertEqual(data["summaries"], {})
+        self.assertEqual(
+            data["contexts"]["c2c:user"], ["今天画画了吗", "Ayane：第二句"]
+        )
         await bot.close()
 
     async def test_ambient_prompt_differs(self):
