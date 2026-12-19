@@ -57,14 +57,37 @@ API_KEY=sk-xxx
 
 ### 3. 启动
 
-Docker Compose：
+Docker Compose（推荐使用 GHCR 预构建镜像）：
+
+```bash
+docker compose pull
+docker compose up -d
+docker compose logs -f ayane
+```
+
+本地修改代码后重新构建：
 
 ```bash
 docker compose up -d --build
 docker compose logs -f ayane
 ```
 
-或使用预构建镜像：
+直接使用 Docker（GHCR 镜像支持 `linux/amd64` 与 `linux/arm64`）：
+
+```bash
+docker pull ghcr.io/pzwboy/ayane-chat-bot:v1.3.0
+
+docker run -d \
+  --name ayane \
+  --env-file .env \
+  -v ayane-data:/app/data \
+  --restart unless-stopped \
+  ghcr.io/pzwboy/ayane-chat-bot:v1.3.0
+```
+
+镜像同时提供 `latest` 标签；生产环境建议固定版本号。
+
+无法访问 GHCR 或需要离线安装时，可下载 Release 里的离线镜像包：
 
 ```bash
 curl -LO https://github.com/pzwboy/ayane-chat-bot/releases/download/v1.3.0/ayane-chat-bot-v1.3.0.tar.gz
@@ -270,6 +293,7 @@ Dockerfile          镜像构建
 compose.yaml        一键启动（已挂载 ayane-data 卷）
 requirements.txt    Python 依赖
 .env.example        环境变量模板
+.github/workflows/docker.yml  推送 v* 标签时自动构建并发布 GHCR 镜像
 ```
 
 ## 本地测试

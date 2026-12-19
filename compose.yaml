@@ -1,5 +1,6 @@
 services:
   ayane:
+    image: ghcr.io/pzwboy/ayane-chat-bot:latest
     build: .
     env_file: .env
     init: true
