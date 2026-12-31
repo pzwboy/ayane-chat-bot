@@ -77,14 +77,14 @@ docker compose logs -f ayane
 直接使用 Docker（GHCR 镜像支持 `linux/amd64` 与 `linux/arm64`）：
 
 ```bash
-docker pull ghcr.io/pzwboy/ayane-chat-bot:v1.3.3
+docker pull ghcr.io/pzwboy/ayane-chat-bot:v1.3.2
 
 docker run -d \
   --name ayane \
   --env-file .env \
   -v ayane-data:/app/data \
   --restart unless-stopped \
-  ghcr.io/pzwboy/ayane-chat-bot:v1.3.3
+  ghcr.io/pzwboy/ayane-chat-bot:v1.3.2
 ```
 
 镜像同时提供 `latest` 标签；生产环境建议固定版本号。
@@ -92,15 +92,15 @@ docker run -d \
 无法访问 GHCR 或需要离线安装时，可下载 Release 里的离线镜像包：
 
 ```bash
-curl -LO https://github.com/pzwboy/ayane-chat-bot/releases/download/v1.3.3/ayane-chat-bot-v1.3.3.tar.gz
-docker load -i ayane-chat-bot-v1.3.3.tar.gz
+curl -LO https://github.com/pzwboy/ayane-chat-bot/releases/download/v1.3.2/ayane-chat-bot-v1.3.2.tar.gz
+docker load -i ayane-chat-bot-v1.3.2.tar.gz
 
 docker run -d \
   --name ayane \
   --env-file .env \
   -v ayane-data:/app/data \
   --restart unless-stopped \
-  ayane-chat-bot:v1.3.3
+  ayane-chat-bot:v1.3.2
 ```
 
 `-v ayane-data:/app/data` 用于持久化记忆文件，删除重建容器后上下文、摘要和重要事项不会丢失。
