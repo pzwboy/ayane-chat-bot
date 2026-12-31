@@ -7,5 +7,6 @@ __pycache__/
 *.tar
 .venv/
 tests/
-data/
+data/*
+!data/persona.txt
 .uploads/

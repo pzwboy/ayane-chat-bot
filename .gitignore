@@ -6,4 +6,5 @@ __pycache__/
 *.tar.gz
 .venv/
 artifacts/
-data/
+data/*
+!data/persona.txt

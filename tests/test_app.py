@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -40,6 +41,13 @@ def settings(**overrides):
     return Settings(**values)
 
 
+TIME_PREFIX = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\] ")
+
+
+def strip_times(lines):
+    return [TIME_PREFIX.sub("", line) for line in lines]
+
+
 def make_chat(**overrides):
     cfg = settings(**overrides)
     memory = MemoryStore(
@@ -51,6 +59,7 @@ def make_chat(**overrides):
         persona_file=cfg.persona_file,
         persona_prompt=cfg.persona_prompt,
         bot_name=cfg.bot_name,
+        timezone=cfg.timezone,
     )
     return AIChat(cfg, memory), memory
 
@@ -219,7 +228,7 @@ class CoreTests(unittest.TestCase):
         memory = MemoryStore(path, history_turns=2)
         self.assertTrue(os.path.exists(path))
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        self.assertIn("Ayane", raw["persona"])
+        self.assertIn("AI聊天助手", raw["persona"])
         self.assertIn("JSON", raw["format"])
 
         for index in range(3):
@@ -228,17 +237,21 @@ class CoreTests(unittest.TestCase):
         reloaded = MemoryStore(path, history_turns=2)
         data = reloaded.read()
         self.assertEqual(
-            data["contexts"]["c2c:u1"],
+            strip_times(data["contexts"]["c2c:u1"]),
             ["u1", "Ayane：a1", "u2", "Ayane：a2"],
+        )
+        self.assertRegex(
+            data["contexts"]["c2c:u1"][0], r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\] "
         )
         self.assertEqual(len(data["important"]), 3)
         prompt = reloaded.render("c2c:u1")
+        self.assertIn("【当前时间】", prompt)
         self.assertIn("u2", prompt)
         self.assertIn("Ayane：a2", prompt)
         self.assertIn("记1", prompt)
         self.assertIn("JSON", prompt)
         # 被挤出上下文的旧对话进入待压缩队列
-        self.assertEqual(data["pending"]["c2c:u1"], ["u0", "Ayane：a0"])
+        self.assertEqual(strip_times(data["pending"]["c2c:u1"]), ["u0", "Ayane：a0"])
 
     def test_memory_forget_removes_only_existing_important(self):
         path = os.path.join(tempfile.gettempdir(), f"ayane-mem-{uuid.uuid4().hex}.json")
@@ -270,7 +283,7 @@ class CoreTests(unittest.TestCase):
 
         old_summary, pending = memory.prepare_summary("chat")
         self.assertEqual(old_summary, "")
-        self.assertEqual(pending, ["u0", "Ayane：a0"])
+        self.assertEqual(strip_times(pending), ["u0", "Ayane：a0"])
         self.assertEqual(memory.render("chat").count("更早对话的摘要"), 0)
 
         memory.apply_summary("chat", "用户和 Ayane 聊了 u0/a0，约好继续画画。")
@@ -440,6 +453,7 @@ class CoreTests(unittest.TestCase):
             "PERSONA_PROMPT": "自定义人设",
             "BOT_NAME": "小助手",
             "BOT_ALIASES": "小助手，小助",
+            "TIMEZONE": "UTC",
         }
         with patch.dict("os.environ", env, clear=True):
             loaded = Settings.from_env()
@@ -447,6 +461,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(loaded.persona_prompt, "自定义人设")
         self.assertEqual(loaded.bot_name, "小助手")
         self.assertEqual(loaded.bot_aliases, ("小助手", "小助"))
+        self.assertEqual(loaded.timezone, "UTC")
 
         with patch.dict(
             "os.environ",
@@ -457,6 +472,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(default.persona_file, "")
         self.assertEqual(default.bot_name, "Ayane")
         self.assertEqual(default.bot_aliases, ("Ayane", "绫音"))
+        self.assertEqual(default.timezone, "Asia/Shanghai")
 
     def test_group_message_parser_registered(self):
         state = ConnectionState(lambda *args: None, None)
@@ -607,7 +623,10 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Ayane／绫音", prompt)
 
         memory.append_exchange("chat", "你好", "在的", "重要信息")
-        self.assertEqual(memory.read()["contexts"]["chat"], ["你好", "小助手：在的"])
+        self.assertEqual(
+            strip_times(memory.read()["contexts"]["chat"]),
+            ["你好", "小助手：在的"],
+        )
         self.assertIn("【小助手 认为重要的事】", memory.render("chat"))
 
         bot = AyaneBot(
@@ -670,7 +689,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(fake_ai.summary_calls), 1)
         old_summary, pending = fake_ai.summary_calls[0]
         self.assertEqual(old_summary, "")
-        self.assertEqual(pending, ["你好呀", "Ayane：第一句回复"])
+        self.assertEqual(strip_times(pending), ["你好呀", "Ayane：第一句回复"])
         data = bot.memory.read()
         self.assertEqual(data["summaries"]["c2c:user"], "用户和 Ayane 互相打了招呼。")
         self.assertEqual(data["pending"], {})
@@ -699,7 +718,8 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["pending"], {})
         self.assertEqual(data["summaries"], {})
         self.assertEqual(
-            data["contexts"]["c2c:user"], ["今天画画了吗", "Ayane：第二句"]
+            strip_times(data["contexts"]["c2c:user"]),
+            ["今天画画了吗", "Ayane：第二句"],
         )
         await bot.close()
 
@@ -732,7 +752,9 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replied.replies, [{"content": "嗯，我在。"}])
         self.assertEqual(len(bot.ai.calls), 2)
         context = bot.memory.read()["contexts"]["c2c:user"]
-        self.assertEqual(context, ["广告", "你好", "Ayane：嗯，我在。"])
+        self.assertEqual(
+            strip_times(context), ["广告", "你好", "Ayane：嗯，我在。"]
+        )
         await bot.close()
 
     async def test_bot_records_remember_into_memory(self):
@@ -821,7 +843,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.ai.calls[0][0], "成员u1：在吗")
         self.assertTrue(bot.ai.calls[0][2])
         self.assertEqual(
-            bot.memory.read()["contexts"]["group:g1"],
+            strip_times(bot.memory.read()["contexts"]["group:g1"]),
             ["成员u1：在吗", "Ayane：在的，怎么啦？"],
         )
         await bot.close()
@@ -853,7 +875,8 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual(
-            bot.memory.read()["contexts"]["telegram:123"], ["在吗", "Ayane：在的"]
+            strip_times(bot.memory.read()["contexts"]["telegram:123"]),
+            ["在吗", "Ayane：在的"],
         )
         await bot.close()
 
@@ -886,7 +909,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(bot.ai.calls, [("小明：在吗", "telegram:-100", True)])
         self.assertEqual(
-            bot.memory.read()["contexts"]["telegram:-100"],
+            strip_times(bot.memory.read()["contexts"]["telegram:-100"]),
             ["小明：在吗", "Ayane：在的，怎么啦？"],
         )
         await bot.close()
