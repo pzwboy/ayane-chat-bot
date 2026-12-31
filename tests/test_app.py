@@ -246,6 +246,8 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(len(data["important"]), 3)
         prompt = reloaded.render("c2c:u1")
         self.assertIn("【当前时间】", prompt)
+        self.assertIn("时间戳", prompt)
+        self.assertIn("不要凭记忆猜测或编造时间", prompt)
         self.assertIn("u2", prompt)
         self.assertIn("Ayane：a2", prompt)
         self.assertIn("记1", prompt)
@@ -651,6 +653,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["model"], "deepseek-flash")
         system_prompt = payload["messages"][0]["content"]
         self.assertIn("记忆", system_prompt)
+        self.assertIn("时间信息", system_prompt)
         self.assertIn("200", system_prompt)
         user_content = payload["messages"][1]["content"]
         self.assertIn("旧摘要内容", user_content)

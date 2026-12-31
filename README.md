@@ -14,7 +14,7 @@
 - 单次请求同时完成「是否回复」判断与「回复内容」生成，token 消耗低
 - 群聊消息自动带上发言人昵称，上下文按会话共享，接近真人群聊的阅读体验
 - 支持自定义人设与 Bot 名称/别名：无人设时默认使用通用 AI 聊天助手人设，仓库在 `data/persona.txt` 提供 Ayane 示例
-- 消息带时间：系统提示包含当前时间，聊天记录每行带时间戳，方便模型理解先后顺序与时间
+- 消息带时间：系统提示包含当前时间，聊天记录每行带时间戳，格式规则要求模型以时间和时间戳为准，不凭记忆猜测
 - 单文件记忆 `data/memory.json`：人设、JSON 格式、各会话近期上下文、压缩摘要和 Bot 认为重要的事，回复前重新读取
 - 伪无限上下文：超出 `HISTORY_TURNS` 被挤出的旧对话由 AI 总结压缩进记忆文件，随着对话不断合并更新
 - AI 可自行忘却：通过 `forget` 字段删除过时/矛盾的重要事项；摘要超长时会二次压缩并在句子边界收尾
@@ -77,14 +77,14 @@ docker compose logs -f ayane
 直接使用 Docker（GHCR 镜像支持 `linux/amd64` 与 `linux/arm64`）：
 
 ```bash
-docker pull ghcr.io/pzwboy/ayane-chat-bot:v1.3.2
+docker pull ghcr.io/pzwboy/ayane-chat-bot:v1.3.3
 
 docker run -d \
   --name ayane \
   --env-file .env \
   -v ayane-data:/app/data \
   --restart unless-stopped \
-  ghcr.io/pzwboy/ayane-chat-bot:v1.3.2
+  ghcr.io/pzwboy/ayane-chat-bot:v1.3.3
 ```
 
 镜像同时提供 `latest` 标签；生产环境建议固定版本号。
@@ -92,15 +92,15 @@ docker run -d \
 无法访问 GHCR 或需要离线安装时，可下载 Release 里的离线镜像包：
 
 ```bash
-curl -LO https://github.com/pzwboy/ayane-chat-bot/releases/download/v1.3.2/ayane-chat-bot-v1.3.2.tar.gz
-docker load -i ayane-chat-bot-v1.3.2.tar.gz
+curl -LO https://github.com/pzwboy/ayane-chat-bot/releases/download/v1.3.3/ayane-chat-bot-v1.3.3.tar.gz
+docker load -i ayane-chat-bot-v1.3.3.tar.gz
 
 docker run -d \
   --name ayane \
   --env-file .env \
   -v ayane-data:/app/data \
   --restart unless-stopped \
-  ayane-chat-bot:v1.3.2
+  ayane-chat-bot:v1.3.3
 ```
 
 `-v ayane-data:/app/data` 用于持久化记忆文件，删除重建容器后上下文、摘要和重要事项不会丢失。
@@ -276,7 +276,7 @@ QQ 网关 (WebSocket) / Telegram Bot API (长轮询)
 - 摘要长度限制在 `SUMMARY_MAX_CHARS` 内；若模型仍超过上限，会再压缩一次，最后兜底也在句子边界结束，避免从句子中间硬截断
 - 摘要失败或为空时保留 `pending`，下次继续重试，不会丢失旧对话
 - 每次回复前都会从磁盘重新读取该文件，把当前时间、人设、重要事项、该会话摘要、本会话近期记录一并放进系统提示，因此可以持续对话而不怕上下文窗口被裁空
-- 聊天记录每行格式为 `[YYYY-MM-DD HH:MM] 发言人：内容`，时间按 `TIMEZONE` 生成；`pending` 和摘要中也会保留这些时间信息
+- 聊天记录每行格式为 `[YYYY-MM-DD HH:MM] 发言人：内容`，时间按 `TIMEZONE` 生成；`pending` 和摘要中也会保留这些时间信息，回答时间/日期/先后顺序时以这些时间戳为准
 - 人设来自 `PERSONA_PROMPT` / `PERSONA_FILE`，未配置或文件不可用时使用通用 AI 聊天助手人设，每次回复前重读；JSON 格式规则仍以代码为准，升级后会自动同步。`important`、`summaries`、`pending`、`contexts` 会保留
 - `important` 最多保留 20 条，可通过 `forget` 字段让 AI 主动遗忘过时/矛盾内容，`remember` 和上下文都会自动去重、限长
 - 上下文记录的是纯文本，便于阅读；JSON 格式规则固定在提示末尾，避免模型被历史文本带偏
